@@ -1,0 +1,7 @@
+/target/
+/instalador/salida/
+/prueba/
+/publicar/
+/prototipo-escuadra/
+*.exe
+captura.png

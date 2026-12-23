@@ -1,0 +1,27 @@
+# Instante
+
+Guarda los últimos segundos de tu partida al pulsar **F8** o automáticamente al conseguir **kills / fin de ronda** en Valorant, CS2 y otros shooters.
+
+## Novedades de esta versión (Edición Black Clover 0.3.0)
+
+- **Cuatro pestañas y temas Black Clover:** fondo integrado del grimorio de cinco hojas, selector de fondo personalizado y cuatro variantes de color en vivo (**Asta**, **Yami**, **Yuno** y **Noelle**).
+- **Clips automáticos de kills y montaje de fin de ronda (100 % seguro con Riot Vanguard y VAC):**
+  - **Cada kill:** guarda un clip individual en cada eliminación (uniendo dobles/triples rápidas).
+  - **Juntar ronda:** anota el momento de cada kill durante la ronda y, al terminar la ronda, arma un **único `.mp4` sin tiempos muertos** con todas las kills conseguidas, sin recomprimir el video.
+  - Usa **Valve Game State Integration (GSI)** oficial en CS2 (`127.0.0.1:47809`, instalable con un clic) y análisis visual pasivo de la textura en GPU para Valorant y otros shooters (sin leer memoria ni tocar el proceso del juego).
+- **Privacidad y captura:** opción de **Solo ventana del juego** (recorta al juego y congela la captura si pasas a Discord o al escritorio), interruptor para **Mostrar cursor del ratón**, margen extra *post-clip* (`0–6 s`) y organización en **subcarpetas por juego con fecha legible**.
+- **Sonido listo para Discord:** aislamiento **Solo audio del juego** (WASAPI *Process Loopback*, excluyendo Spotify y llamadas de Discord) y **mezcla directa de micrófono + juego** en la pista principal con balance de volumen.
+- **Galería y Recortador mejorado:** nueva ventana **Galería** con miniatura, filtro de **★ Favoritos** (protegidos frente a auto-limpieza) y copia directa al portapapeles para pegar con `Ctrl+V` en Discord; recortador con **reproducción en vivo con sonido (`Espacio`)** y aviso de límite de `10 MB` para Discord.
+- **Escuadra en LAN y por Internet:** conexión automática por Internet solo con el código de 8 letras (relé HTTPS puerto 443 firmado con `HMAC-SHA256`, atraviesa CGNAT/NAT simétrico sin abrir puertos ni VPN) más LAN UDP directa y opción manual por IP/STUN.
+
+## Compilar
+
+```powershell
+cargo build --release
+```
+
+Para crear el instalador (necesita [Inno Setup 6](https://jrsoftware.org/isdl.php)):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File instalador\empaquetar.ps1
+```
