@@ -30,6 +30,18 @@ const PONG: u8 = 3;
 const GUARDAR: u8 = 4;
 const ADIOS: u8 = 5;
 
+/// ntfy.sh admite 250 mensajes al día por conexión: por Internet solo se habla cuando hace falta.
+const SALUDO_MINIMO: Duration = Duration::from_secs(5 * 60);
+const DESCANSO: Duration = Duration::from_secs(10 * 60);
+/// Primeras mediciones seguidas, para afinar el reloj al conocerse.
+const PINGS_SEGUIDOS: u32 = 3;
+
+/// Cada cuánto se mide el reloj por Internet con `n` compañeros. En cada vuelta mandamos un PING
+/// y contestamos los de los demás: `n + 1` mensajes, así que con más gente se espacian.
+fn pausa_internet(n: usize) -> Duration {
+    Duration::from_secs((180 * (n as u64 + 1)).max(600))
+}
+
 #[derive(Clone, Debug)]
 pub struct Evento {
     pub id: u64,
@@ -50,7 +62,11 @@ struct Miembro {
     via: Via,
     visto: Instant,
     ping: i64,
-    ultimo_ping: Instant,
+    /// Último PING por Internet y cuántos van.
+    ultimo_ping: Option<Instant>,
+    pings: u32,
+    /// Se perdió por UDP y aún no ha contestado por Internet.
+    dudoso: bool,
     medidas: VecDeque<(i64, i64)>,
 }
 
@@ -58,6 +74,30 @@ impl Miembro {
     fn mejor(&self) -> Option<(i64, i64)> {
         self.medidas.iter().min_by_key(|m| m.0).copied()
     }
+
+    /// Anota señales de vida. Un mensaje por Internet no alarga una conexión UDP: así se nota si cae.
+    fn tocar(&mut self, via: Via) {
+        if matches!(via, Via::Udp(_)) {
+            self.via = via;
+        } else if self.via != Via::Internet {
+            return;
+        }
+        self.visto = Instant::now();
+        self.dudoso = false;
+    }
+
+    fn toca_ping(&self, pausa: Duration) -> bool {
+        let espera = if self.pings < PINGS_SEGUIDOS { Duration::from_secs(15) } else { pausa };
+        self.via == Via::Internet && self.ultimo_ping.is_none_or(|t| t.elapsed() >= espera)
+    }
+}
+
+/// Por dónde se habla. Las pruebas usan solo una parte.
+#[derive(Clone, Copy)]
+struct Red {
+    local: bool,
+    udp: bool,
+    internet: bool,
 }
 
 pub struct Escuadra {
@@ -66,7 +106,7 @@ pub struct Escuadra {
     id: u64,
     clave: [u8; 32],
     canal_internet: String,
-    solo_local: bool,
+    red: Red,
     socket: UdpSocket,
     destinos: Mutex<Vec<SocketAddr>>,
     miembros: Mutex<Vec<Miembro>>,
@@ -74,6 +114,11 @@ pub struct Escuadra {
     pub endpoint_publico: Mutex<Option<SocketAddr>>,
     pub internet_conectado: AtomicBool,
     req_internet: AtomicIsize,
+    /// Hasta cuándo callar porque ntfy.sh dijo que ya son demasiados mensajes.
+    descanso: Arc<Mutex<Option<Instant>>>,
+    fallo_aviso: Arc<AtomicBool>,
+    ultimo_hola: Mutex<Option<Instant>>,
+    hola_pendiente: AtomicBool,
     vistos: Mutex<VecDeque<u64>>,
     ultimo_guardar: Mutex<Option<Instant>>,
     activa: AtomicBool,
@@ -308,8 +353,24 @@ fn escuchar_internet_ruta(canal: &str) -> HSTRING {
     HSTRING::from(format!("/{canal}/json"))
 }
 
+/// Código HTTP de una respuesta ya recibida; 0 si no se puede leer.
+unsafe fn codigo_http(req: *mut c_void) -> u32 {
+    let mut status = 0u32;
+    let mut sz = size_of::<u32>() as u32;
+    let _ = WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        PCWSTR::null(),
+        Some(&mut status as *mut u32 as *mut c_void),
+        &mut sz,
+        null_mut(),
+    );
+    status
+}
+
 /// Publica un paquete firmado (en hex) al canal HTTPS secreto de la escuadra en ntfy.sh.
-fn publicar_https(canal: &str, datos: &[u8]) -> bool {
+/// Devuelve el código HTTP, o 0 si no hubo respuesta.
+fn publicar_https(canal: &str, datos: &[u8]) -> u32 {
     let cuerpo = a_hex(datos);
     let ruta = HSTRING::from(format!("/{canal}"));
     unsafe {
@@ -321,13 +382,13 @@ fn publicar_https(canal: &str, datos: &[u8]) -> bool {
             0,
         );
         if sesion.is_null() {
-            return false;
+            return 0;
         }
         let _ = WinHttpSetTimeouts(sesion, 4000, 4000, 5000, 5000);
         let conn = WinHttpConnect(sesion, w!("ntfy.sh"), 443, 0);
         if conn.is_null() {
             let _ = WinHttpCloseHandle(sesion);
-            return false;
+            return 0;
         }
         let req = WinHttpOpenRequest(
             conn,
@@ -338,7 +399,7 @@ fn publicar_https(canal: &str, datos: &[u8]) -> bool {
             std::ptr::null(),
             WINHTTP_FLAG_SECURE,
         );
-        let mut ok = false;
+        let mut status = 0;
         if !req.is_null() {
             let b = cuerpo.as_bytes();
             let hdrs: Vec<u16> = "Content-Type: text/plain\r\nCache: no\r\n"
@@ -355,23 +416,13 @@ fn publicar_https(canal: &str, datos: &[u8]) -> bool {
             .is_ok()
                 && WinHttpReceiveResponse(req, null_mut()).is_ok()
             {
-                let mut status = 0u32;
-                let mut sz = size_of::<u32>() as u32;
-                let _ = WinHttpQueryHeaders(
-                    req,
-                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                    PCWSTR::null(),
-                    Some(&mut status as *mut u32 as *mut c_void),
-                    &mut sz,
-                    null_mut(),
-                );
-                ok = (200..300).contains(&status);
+                status = codigo_http(req);
             }
             let _ = WinHttpCloseHandle(req);
         }
         let _ = WinHttpCloseHandle(conn);
         let _ = WinHttpCloseHandle(sesion);
-        ok
+        status
     }
 }
 
@@ -395,6 +446,19 @@ impl Escuadra {
         reloj: Box<dyn Fn() -> i64 + Send + Sync>,
         al_guardar: Box<dyn Fn(Evento) + Send>,
     ) -> Result<Arc<Escuadra>, String> {
+        let red = Red { local: solo_local, udp: true, internet: !solo_local };
+        Self::abrir(codigo, nombre, amigo_ip, red, reloj, al_guardar)
+    }
+
+    fn abrir(
+        codigo: &str,
+        nombre: &str,
+        amigo_ip: &str,
+        red: Red,
+        reloj: Box<dyn Fn() -> i64 + Send + Sync>,
+        al_guardar: Box<dyn Fn(Evento) + Send>,
+    ) -> Result<Arc<Escuadra>, String> {
+        let solo_local = red.local;
         let codigo = leer_codigo(codigo).ok_or("Ese código no es válido")?;
         let clave = clave_de(&codigo).ok_or("Windows no pudo preparar la clave")?;
         let canal_hash = firmar(&clave, b"instante-rele-internet-v1").unwrap_or_default();
@@ -429,6 +493,9 @@ impl Escuadra {
             .flat_map(|ip| PUERTOS.map(move |p| SocketAddr::from((ip, p))))
             .collect();
 
+        if !red.udp {
+            destinos.clear();
+        }
         if !solo_local && !amigo_ip.trim().is_empty() {
             for rem in parsear_destinos_remotos(amigo_ip) {
                 if !destinos.contains(&rem) {
@@ -443,7 +510,7 @@ impl Escuadra {
             id: numero_aleatorio(),
             clave,
             canal_internet,
-            solo_local,
+            red,
             socket,
             destinos: Mutex::new(destinos),
             miembros: Mutex::default(),
@@ -451,6 +518,10 @@ impl Escuadra {
             endpoint_publico: Mutex::default(),
             internet_conectado: AtomicBool::new(false),
             req_internet: AtomicIsize::new(0),
+            descanso: Arc::default(),
+            fallo_aviso: Arc::default(),
+            ultimo_hola: Mutex::default(),
+            hola_pendiente: AtomicBool::new(false),
             vistos: Mutex::default(),
             ultimo_guardar: Mutex::default(),
             activa: AtomicBool::new(true),
@@ -469,7 +540,8 @@ impl Escuadra {
         if !solo_local {
             let stun_clon = e.clone();
             std::thread::spawn(move || stun_clon.pedir_stun());
-
+        }
+        if red.internet {
             let hilo_net = e.clone();
             let cb_net = al_guardar_arc;
             std::thread::spawn(move || hilo_net.escuchar_internet(cb_net));
@@ -517,7 +589,7 @@ impl Escuadra {
         for d in self.direcciones_udp() {
             let _ = self.socket.send_to(&m, d);
         }
-        if !self.solo_local {
+        if self.red.internet {
             let canal = self.canal_internet.clone();
             std::thread::spawn(move || {
                 let _ = publicar_https(&canal, &m);
@@ -546,13 +618,35 @@ impl Escuadra {
         }
         let pronto = Instant::now() + Duration::from_millis(100);
         self.repetir.lock().unwrap().push((pronto, 4, m.clone()));
-        if !self.solo_local && self.tiene_miembros_internet() {
+        if self.red.internet && self.tiene_miembros_internet() {
+            // El aviso es lo importante: se intenta aunque estemos callados, y otra vez si falla.
             let canal = self.canal_internet.clone();
+            let (descanso, fallo) = (self.descanso.clone(), self.fallo_aviso.clone());
             std::thread::spawn(move || {
-                let _ = publicar_https(&canal, &m);
+                let mut r = publicar_https(&canal, &m);
+                if r != 429 && !(200..300).contains(&r) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    r = publicar_https(&canal, &m);
+                }
+                if r == 429 {
+                    *descanso.lock().unwrap() = Some(Instant::now() + DESCANSO);
+                }
+                if !(200..300).contains(&r) {
+                    fallo.store(true, Ordering::Relaxed);
+                }
             });
         }
         Evento { id, fin, duracion, quien: self.nombre.clone() }
+    }
+
+    /// Verdadero una sola vez por cada aviso que no pudo salir por Internet.
+    pub fn tomar_fallo(&self) -> bool {
+        self.fallo_aviso.swap(false, Ordering::Relaxed)
+    }
+
+    /// ntfy.sh rechazó mensajes hace poco por ser demasiados.
+    pub fn internet_limitado(&self) -> bool {
+        self.descanso.lock().unwrap().is_some_and(|t| Instant::now() < t)
     }
 
     pub fn nombre_archivo(&self) -> String {
@@ -576,21 +670,26 @@ impl Escuadra {
 
     fn tiene_miembros_internet(&self) -> bool {
         let m = self.miembros.lock().unwrap();
-        m.iter().any(|x| x.via == Via::Internet)
+        // Si alguien lleva unos segundos callado por UDP, se avisa también por Internet.
+        m.iter().any(|x| x.via == Via::Internet || x.visto.elapsed() > Duration::from_secs(3))
     }
 
     fn enviar_internet_async(&self, m: Vec<u8>) {
-        if self.solo_local || !self.activa.load(Ordering::Relaxed) {
+        if !self.red.internet || !self.activa.load(Ordering::Relaxed) || self.internet_limitado() {
             return;
         }
         let canal = self.canal_internet.clone();
+        let descanso = self.descanso.clone();
         std::thread::spawn(move || {
-            let _ = publicar_https(&canal, &m);
+            if publicar_https(&canal, &m) == 429 {
+                *descanso.lock().unwrap() = Some(Instant::now() + DESCANSO);
+            }
         });
     }
 
     fn escuchar_internet(&self, al_guardar: Arc<Mutex<Box<dyn Fn(Evento) + Send>>>) {
         let ruta = escuchar_internet_ruta(&self.canal_internet);
+        let mut espera = Duration::from_secs(2);
         while self.activa.load(Ordering::Relaxed) {
             unsafe {
                 let sesion = WinHttpOpen(
@@ -604,7 +703,8 @@ impl Escuadra {
                     std::thread::sleep(Duration::from_secs(2));
                     continue;
                 }
-                let _ = WinHttpSetTimeouts(sesion, 5000, 5000, 10000, 0);
+                // ntfy.sh da señales cada 45 s: si pasan 2 min sin nada, la conexión murió.
+                let _ = WinHttpSetTimeouts(sesion, 5000, 5000, 10000, 120_000);
                 let conn = WinHttpConnect(sesion, w!("ntfy.sh"), 443, 0);
                 if conn.is_null() {
                     let _ = WinHttpCloseHandle(sesion);
@@ -628,11 +728,16 @@ impl Escuadra {
                 }
                 self.req_internet.store(req as isize, Ordering::SeqCst);
 
-                let ok = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
+                let inicio = Instant::now();
+                let recibido = WinHttpSendRequest(req, None, None, 0, 0, 0).is_ok()
                     && WinHttpReceiveResponse(req, null_mut()).is_ok();
-                if ok {
+                let codigo = if recibido { codigo_http(req) } else { 0 };
+                if codigo == 429 {
+                    *self.descanso.lock().unwrap() = Some(Instant::now() + DESCANSO);
+                }
+                if codigo == 200 {
                     self.internet_conectado.store(true, Ordering::Relaxed);
-                    self.enviar_internet_async(self.mensaje(HOLA, self.nombre.as_bytes()));
+                    self.hola_pendiente.store(true, Ordering::Relaxed);
 
                     let mut linea = Vec::with_capacity(512);
                     let mut chunk = [0u8; 512];
@@ -676,28 +781,33 @@ impl Escuadra {
                 }
                 let _ = WinHttpCloseHandle(conn);
                 let _ = WinHttpCloseHandle(sesion);
+                if inicio.elapsed() > Duration::from_secs(60) && codigo == 200 {
+                    espera = Duration::from_secs(2);
+                }
             }
-            if self.activa.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(2));
+            let hasta = Instant::now() + espera;
+            while self.activa.load(Ordering::Relaxed) && Instant::now() < hasta {
+                std::thread::sleep(Duration::from_millis(250));
             }
+            espera = (espera * 2).min(Duration::from_secs(60));
         }
     }
 
     fn escuchar_udp(&self, al_guardar: Arc<Mutex<Box<dyn Fn(Evento) + Send>>>) {
         let mut buf = [0u8; 512];
         let mut hola_udp = Instant::now();
-        let mut hola_net = Instant::now() + Duration::from_secs(7);
+        let mut hola_net = Instant::now();
         let mut stun_refresco = Instant::now() + Duration::from_secs(25);
         while self.activa.load(Ordering::Relaxed) {
             if Instant::now() >= hola_udp {
                 hola_udp = Instant::now() + Duration::from_secs(1);
                 self.saludar_udp();
             }
-            if !self.solo_local && Instant::now() >= hola_net {
-                hola_net = Instant::now() + Duration::from_secs(9);
-                self.saludar_internet();
+            if self.red.internet && Instant::now() >= hola_net {
+                hola_net = Instant::now() + Duration::from_secs(1);
+                self.hablar_por_internet();
             }
-            if !self.solo_local && Instant::now() >= stun_refresco {
+            if !self.red.local && Instant::now() >= stun_refresco {
                 stun_refresco = Instant::now() + Duration::from_secs(30);
                 self.pedir_stun();
             }
@@ -735,6 +845,10 @@ impl Escuadra {
         match tipo {
             HOLA => self.conocer(id, via, d),
             PING => {
+                // Por Internet el PING lleva el nombre detrás: sirve también de saludo.
+                if via == Via::Internet && d.len() > 8 {
+                    self.conocer(id, via, &d[8..]);
+                }
                 if let Some(t) = entero(d, 0) {
                     let r = self.mensaje(PONG, &enteros(&[t, (self.reloj)()]));
                     match via {
@@ -779,43 +893,51 @@ impl Escuadra {
         for d in &destinos {
             let _ = self.socket.send_to(&m, d);
         }
+        let hay_internet = self.internet_conectado.load(Ordering::Relaxed);
         let mut miembros = self.miembros.lock().unwrap();
-        miembros.retain(|m| match m.via {
-            Via::Udp(_) => m.visto.elapsed() < Duration::from_secs(10),
-            Via::Internet => m.visto.elapsed() < Duration::from_secs(35),
-        });
+        cuidar(&mut miembros, hay_internet);
         for m in miembros.iter_mut() {
             if let Via::Udp(dir) = m.via {
                 m.ping = (self.reloj)();
-                m.ultimo_ping = Instant::now();
                 let p = self.mensaje(PING, &enteros(&[m.ping]));
                 let _ = self.socket.send_to(&p, dir);
             }
         }
     }
 
-    fn saludar_internet(&self) {
-        if !self.internet_conectado.load(Ordering::Relaxed) {
+    /// Saluda al conectar y mide el reloj de los compañeros que están por Internet, sin gastar
+    /// mensajes si no hay nadie: quien llega nuevo es quien saluda.
+    fn hablar_por_internet(&self) {
+        if !self.internet_conectado.load(Ordering::Relaxed) || self.internet_limitado() {
             return;
         }
-        let mut necesita_ping = false;
+        let mut hola = self.ultimo_hola.lock().unwrap();
+        if self.hola_pendiente.load(Ordering::Relaxed)
+            && hola.is_none_or(|t| t.elapsed() >= SALUDO_MINIMO)
         {
-            let mut miembros = self.miembros.lock().unwrap();
-            for m in miembros.iter_mut() {
-                if m.via == Via::Internet && m.ultimo_ping.elapsed() >= Duration::from_secs(12) {
-                    m.ping = (self.reloj)();
-                    m.ultimo_ping = Instant::now();
-                    necesita_ping = true;
-                    self.enviar_internet_async(self.mensaje(PING, &enteros(&[m.ping])));
-                    break;
-                }
-            }
-        }
-        if !necesita_ping {
+            *hola = Some(Instant::now());
+            self.hola_pendiente.store(false, Ordering::Relaxed);
             self.enviar_internet_async(self.mensaje(HOLA, self.nombre.as_bytes()));
         }
-    }
+        drop(hola);
 
+        let mut miembros = self.miembros.lock().unwrap();
+        let pausa = pausa_internet(miembros.iter().filter(|m| m.via == Via::Internet).count());
+        if !miembros.iter().any(|m| m.toca_ping(pausa)) {
+            return;
+        }
+        // Un solo PING vale para todos: cada uno contesta con su reloj.
+        let t = (self.reloj)();
+        for m in miembros.iter_mut().filter(|m| m.via == Via::Internet) {
+            m.ping = t;
+            m.ultimo_ping = Some(Instant::now());
+            m.pings += 1;
+        }
+        drop(miembros);
+        let mut cuerpo = enteros(&[t]);
+        cuerpo.extend_from_slice(self.nombre.as_bytes());
+        self.enviar_internet_async(self.mensaje(PING, &cuerpo));
+    }
     fn repetir_avisos(&self) {
         let mut r = self.repetir.lock().unwrap();
         for (cuando, faltan, m) in r.iter_mut() {
@@ -839,27 +961,16 @@ impl Escuadra {
         }
         let mut miembros = self.miembros.lock().unwrap();
         if let Some(existente) = miembros.iter_mut().find(|m| m.id == id) {
-            existente.visto = Instant::now();
-            // Si ya tenemos conexión UDP directa (menor latencia), no degradamos a Internet.
-            if matches!(via, Via::Udp(_)) {
-                existente.via = via;
-            }
+            existente.tocar(via);
             return;
         }
         if miembros.len() >= MAXIMO {
             return;
         }
         let ping = (self.reloj)();
-        let p = self.mensaje(PING, &enteros(&[ping]));
-        match via {
-            Via::Udp(dir) => {
-                let _ = self.socket.send_to(&p, dir);
-            }
-            Via::Internet => {
-                // Respondemos con nuestro HOLA + PING para descubrirnos mutuamente en < 1 segundo.
-                self.enviar_internet_async(self.mensaje(HOLA, self.nombre.as_bytes()));
-                self.enviar_internet_async(p);
-            }
+        // Por Internet, el PING sale en la próxima vuelta de `hablar_por_internet`.
+        if let Via::Udp(dir) = via {
+            let _ = self.socket.send_to(&self.mensaje(PING, &enteros(&[ping])), dir);
         }
         miembros.push(Miembro {
             id,
@@ -867,7 +978,9 @@ impl Escuadra {
             via,
             visto: Instant::now(),
             ping,
-            ultimo_ping: Instant::now(),
+            ultimo_ping: None,
+            pings: 0,
+            dudoso: false,
             medidas: VecDeque::new(),
         });
     }
@@ -876,12 +989,11 @@ impl Escuadra {
         let mut miembros = self.miembros.lock().unwrap();
         let Some(m) = miembros.iter_mut().find(|m| m.id == id && m.ping == t1) else { return };
         m.ping = i64::MIN;
-        if matches!(via, Via::Udp(_)) {
-            m.via = via;
-        }
-        m.visto = Instant::now();
+        m.tocar(via);
         m.medidas.push_back(medida(t1, suyo, llegada));
-        if m.medidas.len() > 20 {
+        // Por Internet se mide poco, y las medidas viejas ya no valen: los relojes se separan.
+        let tope = if m.via == Via::Internet { 4 } else { 20 };
+        while m.medidas.len() > tope {
             m.medidas.pop_front();
         }
     }
@@ -895,6 +1007,28 @@ impl Escuadra {
         let evento = entero(d, 0)? as u64;
         Some((fin, Evento { id: evento, fin, duracion, quien: m.nombre.clone() }))
     }
+}
+
+/// Quita a quien ya no está. Si se pierde a alguien por UDP y hay Internet, se le busca por ahí.
+fn cuidar(miembros: &mut Vec<Miembro>, hay_internet: bool) {
+    for m in miembros.iter_mut() {
+        if hay_internet && m.via != Via::Internet && m.visto.elapsed() >= Duration::from_secs(10) {
+            m.via = Via::Internet;
+            m.visto = Instant::now();
+            m.dudoso = true;
+            m.ultimo_ping = None;
+            m.pings = 0;
+        }
+    }
+    let pausa = pausa_internet(miembros.iter().filter(|m| m.via == Via::Internet).count());
+    miembros.retain(|m| {
+        let tope = match m.via {
+            Via::Udp(_) => Duration::from_secs(10),
+            Via::Internet if m.dudoso => Duration::from_secs(60),
+            Via::Internet => pausa * 3,
+        };
+        m.visto.elapsed() < tope
+    });
 }
 
 fn medida(salida: i64, suyo: i64, llegada: i64) -> (i64, i64) {
@@ -972,6 +1106,80 @@ mod pruebas {
     }
 
     #[test]
+    fn internet_no_agota_el_cupo() {
+        for n in 1..MAXIMO {
+            // 8 horas de juego, más el saludo y las primeras mediciones de todos.
+            let vueltas = 8 * 3600 / pausa_internet(n).as_secs();
+            let total = (vueltas + PINGS_SEGUIDOS as u64) * (n as u64 + 1) + 1;
+            assert!(total < 250, "{total} mensajes con {n} compañeros");
+        }
+    }
+
+    #[test]
+    fn si_cae_udp_se_busca_por_internet() {
+        let hace = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+        let dir = Via::Udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 47801)));
+        let m = |via, visto| Miembro {
+            id: 1,
+            nombre: "Ana".into(),
+            via,
+            visto,
+            ping: 0,
+            ultimo_ping: Some(Instant::now()),
+            pings: 9,
+            dudoso: false,
+            medidas: VecDeque::new(),
+        };
+        let mut v = vec![m(dir, hace(11))];
+        v[0].tocar(Via::Internet);
+        cuidar(&mut v, true);
+        assert!(v[0].via == Via::Internet && v[0].dudoso && v[0].toca_ping(DESCANSO));
+        v[0].visto = hace(61);
+        let mut contesta = vec![m(Via::Internet, hace(61))];
+        cuidar(&mut v, true);
+        cuidar(&mut contesta, true);
+        assert_eq!((v.len(), contesta.len()), (0, 1));
+        let mut sin_red = vec![m(dir, hace(11))];
+        cuidar(&mut sin_red, false);
+        assert!(sin_red.is_empty());
+    }
+
+    /// Dos escuadras completas que solo se ven por ntfy.sh. Gasta unos 10 mensajes del cupo diario:
+    /// `cargo test -- --ignored escuadra_solo_por_internet`
+    #[test]
+    #[ignore]
+    fn escuadra_solo_por_internet() {
+        let base = Instant::now();
+        let hora = 3600 * SEGUNDO;
+        let reloj = move |extra: i64| -> Box<dyn Fn() -> i64 + Send + Sync> {
+            Box::new(move || (base.elapsed().as_nanos() / 100) as i64 + extra)
+        };
+        let red = Red { local: true, udp: false, internet: true };
+        let codigo = codigo_nuevo().unwrap();
+        let (tx, rx) = channel();
+        let a = Escuadra::abrir(&codigo, "Ana", "", red, reloj(0), Box::new(|_| {})).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        let entrada = Box::new(move |e| tx.send(e).unwrap());
+        let b = Escuadra::abrir(&codigo, "Leo", "", red, reloj(hora), entrada).unwrap();
+        let limite = Instant::now() + Duration::from_secs(20);
+        while (a.companeros().is_empty() || b.companeros().is_empty()) && Instant::now() < limite {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("{:?} {:?}", a.companeros(), b.companeros());
+        assert_eq!((a.companeros().len(), b.companeros().len()), (1, 1));
+        let fin = (base.elapsed().as_nanos() / 100) as i64;
+        let propio = a.avisar(fin, 30 * SEGUNDO);
+        let e = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!((e.id, e.quien.as_str()), (propio.id, "Ana"));
+        let error = (e.fin - (fin + hora)).abs();
+        println!("error de {} ms", error as f64 / 1e4);
+        assert!(error < SEGUNDO / 2 && !a.tomar_fallo());
+        a.salir();
+        b.salir();
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    #[test]
     fn rele_https_internet_en_vivo() {
         let codigo = codigo_nuevo().unwrap();
         let clave = clave_de(&codigo).unwrap();
@@ -1030,7 +1238,7 @@ mod pruebas {
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(6)).unwrap(), b"READY");
         let msg = cerrar_mensaje(&clave, HOLA, 42, b"Amigo");
-        assert!(publicar_https(&canal, &msg));
+        assert_eq!(publicar_https(&canal, &msg), 200);
         let recibido = rx.recv_timeout(Duration::from_secs(6)).unwrap();
         activo.store(false, Ordering::Relaxed);
         assert_eq!(abrir_mensaje(&clave, &recibido), Some((HOLA, 42, &b"Amigo"[..])));

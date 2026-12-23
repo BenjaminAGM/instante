@@ -47,6 +47,14 @@ fn normalizar_tramos(todos: &[Video], pedidos: &[(i64, i64)]) -> Vec<Vec<Video>>
     segmentos
 }
 
+/// Una pista que no suena en ningún tramo (por ejemplo, la voz de antes de mezclarla) no se guarda.
+fn suena_en(t: i64, segmentos: &[Vec<Video>]) -> bool {
+    segmentos.iter().any(|s| match (s.first(), s.last()) {
+        (Some(a), Some(b)) => (a.t..=b.t).contains(&t),
+        _ => false,
+    })
+}
+
 /// Guarda un clip simple (`tramo` opcional).
 pub fn guardar(
     memoria: &Mutex<Memoria>,
@@ -80,7 +88,7 @@ pub fn guardar_tramos(
         };
         let sonidos: Vec<Vec<Audio>> = [&m.audio, &m.micro]
             .into_iter()
-            .filter(|c| !c.is_empty())
+            .filter(|c| c.iter().any(|a| suena_en(a.t, &segmentos)))
             .map(|c| c.iter().cloned().collect())
             .collect();
         (m.formato, m.cabecera.clone(), segmentos, sonidos, m.sonido.clone())
@@ -183,5 +191,7 @@ mod pruebas {
         assert_eq!(segs[0].last().unwrap().t, 134 * SEGUNDO);
         assert_eq!(segs[1][0].t, 180 * SEGUNDO);
         assert_eq!(segs[1].last().unwrap().t, 195 * SEGUNDO);
+        assert!(suena_en(120 * SEGUNDO, &segs) && suena_en(190 * SEGUNDO, &segs));
+        assert!(!suena_en(150 * SEGUNDO, &segs) && !suena_en(100 * SEGUNDO, &segs));
     }
 }

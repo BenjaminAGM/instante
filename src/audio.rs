@@ -86,6 +86,42 @@ impl BandejaVoz {
     }
 }
 
+/// Lo que se espera a que llegue la voz antes de mezclar: cada hilo recoge su sonido a su ritmo.
+pub const ESPERA_MEZCLA: i64 = SEGUNDO * 3 / 10;
+
+/// Junta juego y voz en una pista continua. Avanza con el reloj y no con los paquetes del juego,
+/// porque Windows no entrega ninguno cuando el PC está en silencio y la voz se perdería.
+#[derive(Default)]
+struct Mezclador {
+    juego: BandejaVoz,
+    /// Muestra hasta la que ya se mezcló.
+    hecho: Option<i64>,
+}
+
+impl Mezclador {
+    /// Sonido mezclado desde la última vez hasta la muestra `limite`.
+    fn sacar(&mut self, limite: i64, voz: &BandejaVoz) -> Option<(i64, Vec<u8>)> {
+        let desde = self.hecho.unwrap_or(limite).max(limite - HERCIOS as i64 * 2);
+        if self.hecho.is_some() && limite <= desde {
+            return None;
+        }
+        self.hecho = Some(limite);
+        let mut pcm = vec![0u8; ((limite - desde) * BLOQUE as i64) as usize];
+        self.juego.mezclar_en(desde, &mut pcm);
+        voz.mezclar_en(desde, &mut pcm);
+        (!pcm.is_empty()).then_some((desde, pcm))
+    }
+}
+
+/// Marca que la pista principal lleva la voz. Al soltarla, también por un error, deja de ser así.
+struct Mezclando<'a>(&'a AtomicBool);
+
+impl Drop for Mezclando<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 pub struct Fuente {
     pub memoria: Arc<Mutex<Memoria>>,
     pub activo: Arc<AtomicBool>,
@@ -98,6 +134,8 @@ pub struct Fuente {
     pub vol_juego: Arc<AtomicU32>,
     pub vol_micro: Arc<AtomicU32>,
     pub bandeja_voz: Arc<Mutex<BandejaVoz>>,
+    /// La pista principal está mezclando la voz ahora mismo.
+    pub mezclando: Arc<AtomicBool>,
 }
 
 impl Fuente {
@@ -348,9 +386,27 @@ fn sesion(f: &Fuente) -> Result<()> {
         let mut listos = vec![];
         let mut revisado = Instant::now();
         let mut buf_trabajo = Vec::with_capacity(16384);
+        let mut mezclador: Option<Mezclador> = None;
+        let _marca = (!f.micro).then(|| Mezclando(&f.mezclando));
 
         while f.grabando() {
             std::thread::sleep(Duration::from_millis(45));
+            let mezclar = f.mezclar_voz.load(Ordering::Relaxed);
+            if !f.micro {
+                let junta = mezclar && f.micro_activo.load(Ordering::Relaxed);
+                if junta && mezclador.is_none() {
+                    mezclador = Some(Mezclador::default());
+                } else if !junta {
+                    // Al dejar de mezclar, sale lo que quedaba pendiente.
+                    if let Some(mut m) = mezclador.take() {
+                        let resto = m.sacar(esperado, &f.bandeja_voz.lock().unwrap());
+                        if let Some((pos, pcm)) = resto {
+                            compresor.meter(pos, &pcm, &mut listos)?;
+                        }
+                    }
+                }
+                f.mezclando.store(junta, Ordering::Relaxed);
+            }
             while captura.GetNextPacketSize()? > 0 {
                 let mut p = std::ptr::null_mut();
                 let mut muestras = 0;
@@ -368,7 +424,6 @@ fn sesion(f: &Fuente) -> Result<()> {
                 esperado = pos + muestras as i64;
 
                 let silencio = banderas & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                let mezclar = f.mezclar_voz.load(Ordering::Relaxed);
 
                 if f.micro {
                     let gan = f.vol_micro.load(Ordering::Relaxed) as f32 / 100.0;
@@ -378,7 +433,7 @@ fn sesion(f: &Fuente) -> Result<()> {
                     } else {
                         escalar_pcm(std::slice::from_raw_parts(p, n), gan, &mut buf_trabajo);
                     }
-                    if mezclar && f.solo_juego_o_pc_activo() {
+                    if mezclar {
                         f.bandeja_voz.lock().unwrap().depositar(pos, &buf_trabajo, 1.0);
                     }
                     let r = compresor.meter(pos, &buf_trabajo, &mut listos);
@@ -392,27 +447,35 @@ fn sesion(f: &Fuente) -> Result<()> {
                     } else {
                         escalar_pcm(std::slice::from_raw_parts(p, n), gan, &mut buf_trabajo);
                     }
-                    if mezclar && f.micro_activo.load(Ordering::Relaxed) {
-                        f.bandeja_voz.lock().unwrap().mezclar_en(pos, &mut buf_trabajo);
-                    }
-                    let r = compresor.meter(pos, &buf_trabajo, &mut listos);
+                    let r = match &mut mezclador {
+                        Some(m) => {
+                            m.juego.depositar(pos, &buf_trabajo, 1.0);
+                            Ok(())
+                        }
+                        None => compresor.meter(pos, &buf_trabajo, &mut listos),
+                    };
                     captura.ReleaseBuffer(muestras)?;
                     r?;
                 }
                 ultimo = Instant::now();
             }
 
-            if ultimo.elapsed() > Duration::from_millis(200) {
+            if let Some(m) = &mut mezclador {
+                let limite = posicion(crate::motor::ahora() - ESPERA_MEZCLA);
+                let mezcla = m.sacar(limite, &f.bandeja_voz.lock().unwrap());
+                if let Some((pos, pcm)) = mezcla {
+                    compresor.meter(pos, &pcm, &mut listos)?;
+                }
+            } else if ultimo.elapsed() > Duration::from_millis(200) {
                 compresor.cerrar(&mut listos)?;
             }
             if !listos.is_empty() {
-                let mezclar = f.mezclar_voz.load(Ordering::Relaxed);
                 let mut m = f.memoria.lock().unwrap();
                 for a in listos.drain(..) {
                     if f.grabando() {
-                        // Si la voz ya va mezclada en la pista del juego y el audio del PC está activo,
-                        // no duplicamos una segunda pista salvo que el audio del PC esté apagado.
-                        if f.micro && mezclar && f.solo_juego_o_pc_activo() {
+                        // Si la pista principal no está en marcha (sonido del PC apagado, sin juego
+                        // o con un fallo), la voz va en su propia pista para no perderla.
+                        if f.micro && mezclar && f.mezclando.load(Ordering::Relaxed) {
                             continue;
                         }
                         m.meter_audio(a, f.micro);
@@ -439,10 +502,61 @@ fn sesion(f: &Fuente) -> Result<()> {
     }
 }
 
-impl Fuente {
-    fn solo_juego_o_pc_activo(&self) -> bool {
-        // En el hilo de micrófono `self.activo` es micro; comprobamos si hay pista principal activa
-        // mirando si el sonido del PC no fue vaciado o si solo_juego está corriendo.
-        true
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    const PAQUETE: i64 = 480;
+
+    fn paquete(v: i16) -> Vec<u8> {
+        v.to_le_bytes().repeat(PAQUETE as usize * 2)
+    }
+
+    /// El juego suena solo a ratos y la voz llega siempre tarde: no debe faltar ni una muestra.
+    #[test]
+    fn la_voz_no_se_corta() {
+        let espera = crate::aac::posicion(ESPERA_MEZCLA);
+        for tarde in [0, 45, 90, 200] {
+            let tarde = tarde * 48;
+            let (mut m, mut voz) = (Mezclador::default(), BandejaVoz::default());
+            let (mut voz_hasta, mut juego_hasta) = (0, 0);
+            let mut salida: Vec<i16> = vec![];
+            let mut inicio = None;
+            for vuelta in 1..=60i64 {
+                let ahora = vuelta * 45 * 48;
+                while juego_hasta + PAQUETE <= ahora {
+                    // Entre los segundos 1 y 2 el PC está en silencio: no llega nada.
+                    if !(48_000..96_000).contains(&juego_hasta) {
+                        m.juego.depositar(juego_hasta, &paquete(100), 1.0);
+                    }
+                    juego_hasta += PAQUETE;
+                }
+                while voz_hasta + PAQUETE <= ahora - tarde {
+                    voz.depositar(voz_hasta, &paquete(1000), 1.0);
+                    voz_hasta += PAQUETE;
+                }
+                if let Some((pos, pcm)) = m.sacar(ahora - espera, &voz) {
+                    let desde = *inicio.get_or_insert(pos);
+                    assert_eq!(pos, desde + salida.len() as i64 / 2, "la pista es continua");
+                    salida.extend(pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
+                }
+            }
+            let desde = inicio.unwrap();
+            assert!(salida.len() > 48_000 * 2 * 2);
+            for (i, &v) in salida.iter().enumerate() {
+                let pos = desde + i as i64 / 2;
+                if pos >= 0 {
+                    let juego = if (48_000..96_000).contains(&pos) { 0 } else { 100 };
+                    assert_eq!(v, 1000 + juego, "muestra {pos}, voz {tarde} tarde");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn la_marca_se_quita_sola() {
+        let b = AtomicBool::new(true);
+        drop(Mezclando(&b));
+        assert!(!b.load(Ordering::Relaxed));
     }
 }

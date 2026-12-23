@@ -900,7 +900,7 @@ fn pintar(dc: HDC, hwnd: HWND, app: &App, e: &Estilo) {
         _ => pintar_escuadra(dc, app, e),
     }
 
-    let pistas = c.audio as u8 + (c.micro && !c.mezclar_voz) as u8;
+    let pistas = c.audio as u8 + (c.micro && !(c.audio && c.mezclar_voz)) as u8;
     let seg_reales = if c.auto_kills == 2 { c.segundos.max(150) } else { c.segundos } + c.post_segundos;
     let ram = (c.mbps as f64 + 0.16 * pistas as f64) * seg_reales as f64 / 8.0;
     let clip_mb = (c.mbps as f64 + 0.16 * pistas as f64) * c.segundos as f64 / 8.0;
@@ -939,7 +939,9 @@ fn pintar_escuadra(dc: HDC, app: &App, e: &Estilo) {
             let quienes = s.companeros();
             let online = s.internet_conectado.load(Ordering::Relaxed);
             let lista = if quienes.is_empty() {
-                if online {
+                if s.internet_limitado() {
+                    "Internet saturado: demasiados mensajes por hoy (LAN lista)".to_string()
+                } else if online {
                     "En línea (Internet + LAN) • Pasa el código a tus amigos".to_string()
                 } else {
                     "Conectando canal de Internet... (LAN lista)".to_string()

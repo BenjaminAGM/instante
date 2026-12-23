@@ -2,7 +2,16 @@
 
 Guarda los últimos segundos de tu partida al pulsar **F8** o automáticamente al conseguir **kills / fin de ronda** en Valorant, CS2 y otros shooters.
 
-## Novedades de esta versión (Edición Black Clover 0.3.0)
+## Correcciones de la 0.3.1
+
+- **Auto-limpieza:** solo borra clips con los nombres que pone Instante. Antes podía borrar otros `.mp4` de la carpeta elegida.
+- **CS2:** se corrige la lectura de las kills y del fin de ronda.
+- **Voz:** ya no se corta al mezclarla, ni se pierde con el PC en silencio o con el sonido del PC apagado.
+- **Escuadra por Internet:** gasta muchos menos mensajes y avisa si algo falla. Toda la escuadra debe usar la 0.3.1.
+
+La escuadra por Internet usa el servidor público [ntfy.sh](https://ntfy.sh). Por él pasan avisos pequeños y firmados, pero sin cifrar, con tu apodo; nunca video ni sonido.
+
+## Novedades de la 0.3 (Edición Black Clover)
 
 - **Cuatro pestañas y temas Black Clover:** fondo integrado del grimorio de cinco hojas, selector de fondo personalizado y cuatro variantes de color en vivo (**Asta**, **Yami**, **Yuno** y **Noelle**).
 - **Clips automáticos de kills y montaje de fin de ronda (100 % seguro con Riot Vanguard y VAC):**

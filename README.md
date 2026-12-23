@@ -4,7 +4,11 @@ Grabador de repeticiones instantáneas ligero en **Rust puro + Win32 / Direct3D 
 
 > **Descarga directa:** Ve a [Releases](https://github.com/BenjaminAGM/instante/releases/latest) y descarga **`Instalar-Instante.exe`**.
 
-## Características principales (v0.3.0 — Edición Black Clover)
+> **¿Vienes de la 0.3.0?** Actualiza: la auto-limpieza podía borrar otros `.mp4` de la carpeta elegida. Además, toda la escuadra debe usar la misma versión.
+
+> **Privacidad:** la escuadra por Internet usa el servidor público [ntfy.sh](https://ntfy.sh). Por él pasan avisos pequeños y firmados, pero sin cifrar, con tu apodo; nunca video ni sonido.
+
+## Características principales (v0.3 — Edición Black Clover)
 
 - **Ultra ligero y 100 % nativo:** binario único en Rust sin Electron ni navegadores embebidos. Usa **DXGI Desktop Duplication + Media Foundation (GPU)** en búfer circular en RAM.
 - **Interfaz Black Clover:** fondo integrado del grimorio de cinco hojas, selector de fondo personalizado y cuatro temas en vivo (**Asta**, **Yami**, **Yuno** y **Noelle**).

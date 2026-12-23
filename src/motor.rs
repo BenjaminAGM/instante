@@ -5,7 +5,7 @@ use crate::buffer::{Formato, Memoria, SEGUNDO};
 use crate::config::Config;
 use crate::escuadra::{Escuadra, Evento};
 use crate::jugadas::{CoordinadorJugadas, DetectorJugadas, OjoHud, OrdenAutoClip};
-use crate::{audio, captura, codificador, guardar, juego, jugadas};
+use crate::{audio, captura, codificador, edicion, guardar, juego, jugadas};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,6 +53,7 @@ pub struct App {
     pub mezclar_voz: Arc<AtomicBool>,
     pub vol_juego: Arc<AtomicU32>,
     pub vol_micro: Arc<AtomicU32>,
+    mezclando: Arc<AtomicBool>,
     pausa: Arc<AtomicBool>,
     probar: AtomicBool,
     nivel: AtomicU32,
@@ -95,7 +96,8 @@ pub fn ahora() -> i64 {
 fn ventana_memoria_para(c: &Config) -> i64 {
     // Si se juntan kills hasta el final de la ronda, mantenemos al menos 150 s (ronda entera de Valorant/CS2).
     let seg = if c.auto_kills == 2 { c.segundos.max(150) } else { c.segundos };
-    (seg as i64 + c.post_segundos as i64) * SEGUNDO
+    // Un segundo más: al guardar se espera un poco a que termine de mezclarse la voz.
+    (seg as i64 + c.post_segundos as i64 + 1) * SEGUNDO
 }
 
 impl App {
@@ -116,6 +118,7 @@ impl App {
             vol_juego: Arc::new(AtomicU32::new(config.vol_juego)),
             vol_micro: Arc::new(AtomicU32::new(config.vol_micro)),
             micro: micro_flag,
+            mezclando: Arc::default(),
             pausa: Arc::new(AtomicBool::new(config.juego)),
             probar: AtomicBool::new(config.estreno),
             nivel: AtomicU32::new(0),
@@ -175,6 +178,7 @@ impl App {
                 vol_juego: self.vol_juego.clone(),
                 vol_micro: self.vol_micro.clone(),
                 bandeja_voz: bandeja_voz.clone(),
+                mezclando: self.mezclando.clone(),
             };
             std::thread::spawn(move || {
                 audio::grabar(f, |e| {
@@ -242,6 +246,11 @@ impl App {
                 self.guardar_autoclip(orden);
             }
 
+            let fallo = self.escuadra.lock().unwrap().as_ref().is_some_and(|e| e.tomar_fallo());
+            if fallo {
+                self.anunciar("No se pudo avisar a la escuadra por Internet".into(), true);
+            }
+
             if mando == 0 {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
@@ -285,7 +294,9 @@ impl App {
             let c = self.config.lock().unwrap();
             (c.carpeta.clone(), c.limite, c.auto_limpiar)
         };
+        // La carpeta puede tener videos ajenos: ni se cuentan ni se tocan.
         let mut archivos = listar_mp4_recursivo(&carpeta);
+        archivos.retain(|(ruta, _, _)| es_clip_de_instante(ruta));
         let mut total: u64 = archivos.iter().map(|(_, tam, _)| *tam).sum();
         let tope = limite as u64 * 1_000_000_000;
 
@@ -385,9 +396,6 @@ impl App {
         self.mezclar_voz.store(mezclar, Ordering::Relaxed);
         self.vol_juego.store(vj, Ordering::Relaxed);
         self.vol_micro.store(vm, Ordering::Relaxed);
-        if mezclar {
-            self.memoria.lock().unwrap().micro.clear();
-        }
     }
 
     pub fn onda(&self, columnas: usize) -> (Vec<Option<f32>>, i64) {
@@ -646,6 +654,14 @@ impl App {
         });
     }
 
+    /// La pista mezclada va algo retrasada: espera a que llegue al final del clip.
+    fn esperar_mezcla(&self, fin: Option<i64>) {
+        if let (Some(fin), true) = (fin, self.mezclando.load(Ordering::Relaxed)) {
+            let falta = fin + audio::ESPERA_MEZCLA + SEGUNDO / 7 - ahora();
+            std::thread::sleep(Duration::from_millis((falta / 10_000).clamp(0, 1000) as u64));
+        }
+    }
+
     fn guardar_interno(
         &self,
         evento: Option<&Evento>,
@@ -656,6 +672,8 @@ impl App {
             let c = self.config.lock().unwrap();
             (c.carpeta.clone(), c.sonido)
         };
+        let fin = evento.map(|e| e.fin).or(tramos.and_then(|t| t.iter().map(|x| x.1).max()));
+        self.esperar_mezcla(fin);
         let ruta = self.destino_clip(evento, etiqueta_auto);
         let padre = ruta.parent().unwrap_or(&carpeta_raiz);
         let resultado = std::fs::create_dir_all(padre)
@@ -825,6 +843,47 @@ fn pid_vivo(pid: u32) -> bool {
     }
 }
 
+/// Verdadero si el nombre es de los que pone Instante. Ante la duda, no: la limpieza borra para siempre.
+fn es_clip_de_instante(ruta: &Path) -> bool {
+    let Some(nombre) = ruta.file_name().and_then(|n| n.to_str()) else { return false };
+    let nombre = nombre.to_ascii_lowercase().replace(" [fav]", "").replace("[fav]", "");
+    let Some(mut n) = nombre.strip_suffix(".mp4") else { return false };
+    n = n.strip_prefix("fav-").unwrap_or(n);
+    let cifras = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let mut recorte = false;
+    while let Some(r) = n.strip_prefix("recorte-") {
+        (n, recorte) = (r, true);
+    }
+    let sin_numero = n.rsplit_once('-').filter(|(_, x)| recorte && cifras(x)).map(|(a, _)| a);
+    let propio = |n: &str| {
+        if let Some(r) = n.strip_prefix("escuadra-") {
+            let clave = r.split('-').next().unwrap_or("");
+            return clave.len() == 8
+                && clave.bytes().all(|b| b.is_ascii_hexdigit())
+                && (&r[8..] == "-unido" || edicion::leer_angulo(Path::new(&format!("{n}.mp4"))).is_some());
+        }
+        let Some(r) = n.strip_prefix("clip-") else { return false };
+        // clip-<milisegundos> o clip-<milisegundos>-<proceso>
+        let (marca, proceso) = r.split_once('-').unwrap_or((r, "0"));
+        if marca.len() == 13 && cifras(marca) && cifras(proceso) {
+            return true;
+        }
+        // clip-2026-12-23_03-25-10, con _kill, _3kills, _ronda-4kills y _2 detrás
+        const FORMA: &[u8] = b"0000-00-00_00-00-00";
+        let b = r.as_bytes();
+        b.len() >= FORMA.len()
+            && b.iter().zip(FORMA).all(|(c, f)| if *f == b'0' { c.is_ascii_digit() } else { c == f })
+            && (b.len() == FORMA.len()
+                || r[FORMA.len()..].strip_prefix('_').is_some_and(|cola| {
+                    cola.split('_').all(|p| {
+                        let p = p.strip_prefix("ronda-").unwrap_or(p);
+                        p == "kill" || cifras(p.strip_suffix("kills").unwrap_or(p))
+                    })
+                }))
+    };
+    propio(n) || sin_numero.is_some_and(propio)
+}
+
 pub fn listar_mp4_recursivo(raiz: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
     let mut salida = Vec::new();
     let Ok(entradas) = std::fs::read_dir(raiz) else { return salida };
@@ -848,4 +907,44 @@ pub fn listar_mp4_recursivo(raiz: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
         }
     }
     salida
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn la_limpieza_solo_reconoce_clips_propios() {
+        for n in [
+            "clip-1797909477751.mp4",
+            "clip-1797909477751-4321.mp4",
+            "clip-2026-12-23_03-25-10.mp4",
+            "clip-2026-12-23_03-25-10_2.mp4",
+            "clip-2026-12-23_03-25-10_kill.mp4",
+            "clip-2026-12-23_03-25-10_3kills_2.mp4",
+            "clip-2026-12-23_03-25-10_ronda-4kills [FAV].mp4",
+            "fav-clip-1797909477751.mp4",
+            "recorte-clip-2026-12-23_03-25-10.mp4",
+            "recorte-clip-2026-12-23_03-25-10_kill-2.mp4",
+            "escuadra-22D1025A-Ana-7034-936ms.mp4",
+            "escuadra-22D1025A-unido.mp4",
+        ] {
+            assert!(es_clip_de_instante(Path::new(n)), "{n}");
+        }
+        for n in [
+            "boda.mp4",
+            "clip-boda.mp4",
+            "clip-2026.mp4",
+            "clip-2026-12-23_03-25-10 cumple de Ana.mp4",
+            "clip-2026-12-23_03-25-10_boda.mp4",
+            "clip-ñandú-largo-de-verdad.mp4",
+            "clip-1797909477751.txt",
+            "recorte-boda.mp4",
+            "escuadra-vacaciones.mp4",
+            "escuadra-ñandúes-unido.mp4",
+            "2026-12-23 03-25-10.mp4",
+        ] {
+            assert!(!es_clip_de_instante(Path::new(n)), "{n}");
+        }
+    }
 }

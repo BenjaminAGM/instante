@@ -107,47 +107,47 @@ impl DetectorJugadas {
             let texto = String::from_utf8_lossy(&buf[..leido]);
             let cuerpo = texto.split("\r\n\r\n").nth(1).unwrap_or(&texto);
 
-            self.gsi_latido.store(crate::motor::ahora() as u64, Ordering::Relaxed);
+            self.procesar_gsi(cuerpo, &mut kills_ronda_prev, &mut fase_ronda_prev);
+        }
+    }
 
-            // Solo contar kills del propio jugador, no de compañeros al espectar.
-            let prov_id = campo_json_cadena_en(cuerpo, "provider", "steamid");
-            let jug_id = campo_json_cadena_en(cuerpo, "player", "steamid");
-            let es_propio = match (&prov_id, &jug_id) {
-                (Some(a), Some(b)) => a == b,
-                _ => true,
-            };
+    fn procesar_gsi(&self, cuerpo: &str, kills_prev: &mut Option<u32>, fase_prev: &mut String) {
+        // Solo contar kills del propio jugador, no de compañeros al espectar.
+        let Some(prov_id) = json_cadena(cuerpo, &["provider", "steamid"]) else { return };
+        // Mientras haya latido se apaga la visión del HUD: solo vale un mensaje que se entiende.
+        self.gsi_latido.store(crate::motor::ahora() as u64, Ordering::Relaxed);
+        let es_propio = json_cadena(cuerpo, &["player", "steamid"]).is_none_or(|j| j == prov_id);
 
-            let fase_ronda = campo_json_cadena_en(cuerpo, "round", "phase").unwrap_or_default();
-            let fase_mapa = campo_json_cadena_en(cuerpo, "map", "phase").unwrap_or_default();
+        let fase = json_cadena(cuerpo, &["round", "phase"]).unwrap_or_default();
+        let fase_mapa = json_cadena(cuerpo, &["map", "phase"]).unwrap_or_default();
 
-            if es_propio {
-                if let Some(rk) = campo_json_numero_en(cuerpo, "state", "round_kills") {
-                    if let Some(prev) = kills_ronda_prev {
-                        if rk > prev && (fase_ronda == "live" || fase_ronda == "over") {
-                            for _ in 0..(rk - prev).min(5) {
-                                self.empujar(Senal::Kill { juego: "CS2".into() });
-                            }
+        if es_propio {
+            let kills = json_valor(cuerpo, &["player", "state", "round_kills"]);
+            if let Some(rk) = kills.and_then(|v| v.parse::<u32>().ok()) {
+                if let Some(prev) = *kills_prev {
+                    if rk > prev && (fase == "live" || fase == "over") {
+                        for _ in 0..(rk - prev).min(5) {
+                            self.empujar(Senal::Kill { juego: "CS2".into() });
                         }
                     }
-                    kills_ronda_prev = Some(rk);
                 }
+                *kills_prev = Some(rk);
             }
+        }
 
-            if !fase_ronda.is_empty() && fase_ronda != fase_ronda_prev {
-                if (fase_ronda_prev == "live" && (fase_ronda == "over" || fase_ronda == "freezetime"))
-                    || fase_mapa == "gameover"
-                {
-                    self.empujar(Senal::FinRonda { juego: "CS2".into() });
-                }
-                if fase_ronda == "freezetime" {
-                    kills_ronda_prev = Some(0);
-                }
-                fase_ronda_prev = fase_ronda;
+        if !fase.is_empty() && fase != *fase_prev {
+            if (*fase_prev == "live" && (fase == "over" || fase == "freezetime"))
+                || fase_mapa == "gameover"
+            {
+                self.empujar(Senal::FinRonda { juego: "CS2".into() });
             }
+            if fase == "freezetime" {
+                *kills_prev = Some(0);
+            }
+            *fase_prev = fase.to_string();
         }
     }
 }
-
 fn largo_http(b: &[u8]) -> Option<(usize, usize)> {
     let s = std::str::from_utf8(b).ok()?;
     let pos = s.find("\r\n\r\n")?;
@@ -161,37 +161,83 @@ fn largo_http(b: &[u8]) -> Option<(usize, usize)> {
     Some((pos + 4, 0))
 }
 
-fn campo_json_cadena_en(json: &str, bloque: &str, clave: &str) -> Option<String> {
-    let b_pat = format!("\"{bloque}\"");
-    let desde = json.find(&b_pat)?;
-    let sub = &json[desde..];
-    let fin_bloque = sub.find('}').unwrap_or(sub.len());
-    let sub = &sub[..fin_bloque];
-    let k_pat = format!("\"{clave}\"");
-    let k_pos = sub.find(&k_pat)?;
-    let resto = &sub[k_pos + k_pat.len()..];
-    let dos_puntos = resto.find(':')?;
-    let resto = resto[dos_puntos + 1..].trim_start();
-    let sin_comilla = resto.strip_prefix('"')?;
-    let cierre = sin_comilla.find('"')?;
-    Some(sin_comilla[..cierre].to_string())
+fn saltar_blancos(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
 }
 
-fn campo_json_numero_en(json: &str, bloque: &str, clave: &str) -> Option<u32> {
-    let b_pat = format!("\"{bloque}\"");
-    let desde = json.find(&b_pat)?;
-    let sub = &json[desde..];
-    let fin_bloque = sub.find('}').unwrap_or(sub.len());
-    let sub = &sub[..fin_bloque];
-    let k_pat = format!("\"{clave}\"");
-    let k_pos = sub.find(&k_pat)?;
-    let resto = &sub[k_pos + k_pat.len()..];
-    let dos_puntos = resto.find(':')?;
-    let resto = resto[dos_puntos + 1..].trim_start();
-    let digitos: String = resto.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digitos.parse().ok()
+/// Posición justo después del valor JSON que empieza en `i`.
+fn fin_valor(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut hondo = 0usize;
+    loop {
+        match *b.get(i)? {
+            b'"' => {
+                i += 1;
+                while *b.get(i)? != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'{' | b'[' => {
+                hondo += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                hondo = hondo.checked_sub(1)?;
+                i += 1;
+            }
+            _ if hondo > 0 => i += 1,
+            _ => {
+                while b.get(i).is_some_and(|c| !matches!(c, b',' | b'}' | b']') && !c.is_ascii_whitespace()) {
+                    i += 1;
+                }
+            }
+        }
+        if hondo == 0 {
+            return Some(i);
+        }
+    }
 }
 
+/// Valor en bruto que hay en esa ruta de claves. Respeta el anidado: `map` también tiene
+/// un campo `round`, que no es el bloque `round`.
+fn json_valor<'a>(json: &'a str, ruta: &[&str]) -> Option<&'a str> {
+    let Some((clave, resto)) = ruta.split_first() else { return Some(json) };
+    let b = json.as_bytes();
+    let mut i = saltar_blancos(b, 0);
+    if *b.get(i)? != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        i = saltar_blancos(b, i);
+        if *b.get(i)? != b'"' {
+            return None;
+        }
+        let fin_clave = fin_valor(b, i)?;
+        let actual = json.get(i + 1..fin_clave - 1)?;
+        i = saltar_blancos(b, fin_clave);
+        if *b.get(i)? != b':' {
+            return None;
+        }
+        i = saltar_blancos(b, i + 1);
+        let fin = fin_valor(b, i)?;
+        if actual == *clave {
+            return json_valor(json.get(i..fin)?, resto);
+        }
+        i = saltar_blancos(b, fin);
+        if *b.get(i)? != b',' {
+            return None;
+        }
+        i += 1;
+    }
+}
+
+fn json_cadena<'a>(json: &'a str, ruta: &[&str]) -> Option<&'a str> {
+    json_valor(json, ruta)?.strip_prefix('"')?.strip_suffix('"')
+}
 /// Busca la carpeta `cfg` de CS2 en Steam e instala `gamestate_integration_instante.cfg`.
 pub fn instalar_gsi_cs2() -> Option<PathBuf> {
     let mut raices = vec![
@@ -692,5 +738,67 @@ impl CoordinadorJugadas {
         self.primera_kill_ronda = None;
         self.ultima_kill_ronda = None;
         self.cierre_ronda_en = None;
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    fn detector() -> DetectorJugadas {
+        DetectorJugadas {
+            cola: Mutex::default(),
+            gsi_latido: AtomicU64::new(0),
+            estado_texto: Mutex::default(),
+            activo: AtomicBool::new(true),
+        }
+    }
+
+    /// `map` lleva un número `round`, y el nombre del jugador puede traer llaves y comillas.
+    fn carga(fase: &str, jugador: &str, kills: u32, mapa_antes: bool) -> String {
+        let mapa = r#""map":{"phase":"live","round":3,"team_ct":{"score":1},"team_t":{"score":2}}"#;
+        let ronda = format!(r#""round": {{ "phase": "{fase}" }}"#);
+        let (a, b) = if mapa_antes { (mapa, &ronda[..]) } else { (&ronda[..], mapa) };
+        format!(
+            r#"{{"provider":{{"name":"CS","appid":730,"steamid":"765"}},{a},{b},
+            "player":{{"steamid":"{jugador}","name":"}}\"round\":{{","state":{{"health":100,"round_kills":{kills}}}}},
+            "previously":{{"player":{{"state":{{"round_kills":9}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn cs2_detecta_kills_y_fin_de_ronda() {
+        for mapa_antes in [true, false] {
+            let d = detector();
+            let (mut kills, mut fase) = (None, String::new());
+            for (f, jugador, k) in [
+                ("freezetime", "765", 0),
+                ("live", "765", 0),
+                ("live", "765", 1),
+                ("live", "999", 4), // mirando a un compañero
+                ("live", "765", 3),
+                ("over", "765", 3),
+                ("freezetime", "765", 0),
+            ] {
+                d.procesar_gsi(&carga(f, jugador, k, mapa_antes), &mut kills, &mut fase);
+            }
+            let mut s = String::new();
+            while let Some(x) = d.sacar() {
+                s.push(if matches!(x, Senal::Kill { .. }) { 'k' } else { 'F' });
+            }
+            assert_eq!(s, "kkkF", "mapa antes: {mapa_antes}");
+            assert!(d.gsi_latido.load(Ordering::Relaxed) > 0);
+        }
+    }
+
+    #[test]
+    fn un_mensaje_raro_no_apaga_la_vision() {
+        let d = detector();
+        let entera = carga("live", "765", 1, true);
+        for m in ["", "hola", "{", "{}", "[1]", "{\"provider\":", "{\"a\":\"\\", &entera[..20]] {
+            d.procesar_gsi(m, &mut None, &mut String::new());
+        }
+        assert_eq!(d.gsi_latido.load(Ordering::Relaxed), 0);
+        assert!(d.sacar().is_none());
     }
 }
