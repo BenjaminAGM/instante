@@ -45,7 +45,12 @@ const ID_FAV: usize = 1009;
 const ID_RECORTAR_GAL: usize = 1010;
 const ID_BORRAR_GAL: usize = 1011;
 const ID_SOLO_FAV: usize = 1012;
+const ID_DISCORD: usize = 1013;
+const ID_POR_REVISAR: usize = 1014;
 const G_SONIDO: usize = 1100;
+
+/// Discord gratis admite 10 MB por archivo.
+const TOPE_DISCORD: u64 = 9_800_000;
 
 const ANCHO: i32 = 760;
 const ALTO_RECORTAR: i32 = 566;
@@ -99,6 +104,14 @@ struct Union {
     hecho: Option<PathBuf>,
 }
 
+/// Compresión en marcha para Discord.
+struct Tarea {
+    avance: Arc<AtomicU32>,
+    cancelar: Arc<AtomicBool>,
+    resultado: Arc<Mutex<Option<std::result::Result<PathBuf, String>>>>,
+    hilo: std::thread::JoinHandle<()>,
+}
+
 #[derive(Clone)]
 struct ItemGaleria {
     ruta: PathBuf,
@@ -114,6 +127,8 @@ struct Galeria {
     elegido: usize,
     desplazamiento: usize,
     solo_favoritos: bool,
+    /// Solo momentos marcados que aún no son favoritos.
+    por_revisar: bool,
     miniatura: Option<((u32, u32), Vec<u8>, f64, u32, u32)>,
 }
 
@@ -127,6 +142,7 @@ struct Ui {
     estilo: Estilo,
     controles: Vec<(HWND, [i32; 4])>,
     trabajo: Trabajo,
+    tarea: Option<Tarea>,
     carpeta: PathBuf,
     mensaje: (String, bool),
 }
@@ -454,6 +470,125 @@ fn mover(r: &mut Recorte, extremo: u8, t: i64, exacta: bool) {
     }
 }
 
+/// Primer nombre libre para un recorte de ese clip.
+fn ruta_recorte(clip: &Path, carpeta: &Path) -> PathBuf {
+    let base = clip.file_stem().unwrap_or_default().to_string_lossy();
+    let carpeta = clip.parent().unwrap_or(carpeta);
+    let mut i = 1;
+    loop {
+        let n = if i == 1 { String::new() } else { format!("-{i}") };
+        let ruta = carpeta.join(format!("recorte-{base}{n}.mp4"));
+        if !ruta.exists() {
+            return ruta;
+        }
+        i += 1;
+    }
+}
+
+/// Deja el tramo en menos de 10 MB, en otro hilo. Si ya está en ello, lo cancela.
+fn para_discord(hwnd: HWND) {
+    let cancelado = con(|u| match &u.tarea {
+        Some(t) => {
+            t.cancelar.store(true, Ordering::Relaxed);
+            true
+        }
+        None => false,
+    });
+    if cancelado != Some(false) {
+        return;
+    }
+    detener_preview(hwnd);
+    let voz = unsafe { IsDlgButtonChecked(hwnd, ID_VOZ as i32) == BST_CHECKED.0 };
+    let empezo = con(|u| {
+        let Trabajo::Recortar(Some(r)) = &u.trabajo else { return false };
+        let (origen, desde, hasta) = (r.clip.ruta.clone(), r.desde, r.hasta);
+        let destino = ruta_recorte(&origen, &u.carpeta);
+        let avance = Arc::new(AtomicU32::new(0));
+        let cancelar = Arc::new(AtomicBool::new(false));
+        let resultado = Arc::new(Mutex::new(None));
+        let (av, ca, re) = (avance.clone(), cancelar.clone(), resultado.clone());
+        let hilo = std::thread::spawn(move || {
+            unsafe {
+                use windows::Win32::System::Com::*;
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let hacer = || -> Result<()> {
+                let c = Clip::abrir(&origen)?;
+                // Si el tramo ya cabe tal cual, no pierde calidad.
+                exportar(&c, &destino, desde, hasta, voz)?;
+                if std::fs::metadata(&destino).is_ok_and(|m| m.len() <= TOPE_DISCORD) {
+                    return Ok(());
+                }
+                let progreso = |p: f64| av.store((p * 100.0) as u32, Ordering::Relaxed);
+                comprimir(&c, &destino, desde, hasta, voz, TOPE_DISCORD, progreso, &ca)
+            };
+            let r = hacer().map_err(|e| e.message());
+            if r.is_err() {
+                let _ = std::fs::remove_file(&destino);
+            }
+            *re.lock().unwrap() = Some(r.map(|()| destino));
+        });
+        u.tarea = Some(Tarea { avance, cancelar, resultado, hilo });
+        true
+    });
+    if empezo == Some(true) {
+        boton_discord(hwnd, true);
+        decir(hwnd, "Preparando para Discord", false);
+        unsafe {
+            SetTimer(hwnd, 3, 200, None);
+        }
+    } else {
+        decir(hwnd, "Primero elige un clip", true);
+    }
+}
+
+fn boton_discord(hwnd: HWND, trabajando: bool) {
+    unsafe {
+        if let Ok(h) = GetDlgItem(hwnd, ID_DISCORD as i32) {
+            let _ = SetWindowTextW(h, if trabajando { w!("Cancelar") } else { w!("Discord 10 MB") });
+            let _ = InvalidateRect(h, None, false);
+        }
+    }
+}
+
+fn mirar_tarea(hwnd: HWND) {
+    let fin = con(|u| {
+        let t = u.tarea.as_ref()?;
+        // Si el hilo se cae sin dejar resultado, tampoco hay que quedarse esperando.
+        let r = t.resultado.lock().unwrap().take();
+        if r.is_none() && !t.hilo.is_finished() {
+            return None;
+        }
+        u.tarea = None;
+        Some(r.unwrap_or_else(|| Err("fallo inesperado".into())))
+    });
+    match fin.flatten() {
+        None => {
+            let p = con(|u| u.tarea.as_ref().map_or(0, |t| t.avance.load(Ordering::Relaxed))).unwrap_or(0);
+            if p > 0 {
+                decir(hwnd, format!("Comprimiendo para Discord: {p} %"), false);
+            }
+        }
+        Some(r) => {
+            unsafe {
+                let _ = KillTimer(hwnd, 3);
+            }
+            boton_discord(hwnd, false);
+            match r {
+                Err(e) => decir(hwnd, format!("No se pudo preparar: {e}"), true),
+                Ok(ruta) => {
+                    let mb = std::fs::metadata(&ruta).map_or(0.0, |m| m.len() as f64 / 1e6);
+                    if copiar_archivo(hwnd, &ruta).is_ok() {
+                        decir(hwnd, format!("Listo y copiado ({mb:.1} MB). Pégalo en Discord con Ctrl+V"), false)
+                    } else {
+                        decir(hwnd, format!("Guardado ({mb:.1} MB), pero no se pudo copiar"), true)
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn exportar_recorte(hwnd: HWND, copiar: bool) {
     detener_preview(hwnd);
     let voz = unsafe { IsDlgButtonChecked(hwnd, ID_VOZ as i32) == BST_CHECKED.0 };
@@ -462,12 +597,7 @@ fn exportar_recorte(hwnd: HWND, copiar: bool) {
     }
     let r = con(|u| {
         let Trabajo::Recortar(Some(r)) = &u.trabajo else { return None };
-        let base = r.clip.ruta.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let carpeta = r.clip.ruta.parent().unwrap_or(&u.carpeta);
-        let ruta = (1..)
-            .map(|i| if i == 1 { String::new() } else { format!("-{i}") })
-            .map(|n| carpeta.join(format!("recorte-{base}{n}.mp4")))
-            .find(|p| !p.exists())?;
+        let ruta = ruta_recorte(&r.clip.ruta, &u.carpeta);
         let r = exportar(&r.clip, &ruta, r.desde, r.hasta, voz);
         if r.is_err() {
             let _ = std::fs::remove_file(&ruta);
@@ -570,6 +700,7 @@ impl Galeria {
             .iter()
             .enumerate()
             .filter(|(_, it)| !self.solo_favoritos || it.favorito)
+            .filter(|(_, it)| !self.por_revisar || (!it.favorito && it.nombre.contains("_marca")))
             .map(|(i, _)| i)
             .collect();
         if self.elegido >= self.filtrados.len() {
@@ -632,20 +763,34 @@ fn alternar_favorito_galeria(hwnd: HWND) {
 }
 
 fn borrar_de_galeria(hwnd: HWND) {
-    let borrado = con(|u| {
+    // Fuera de `con`: si Windows pregunta algo, la ventana tiene que seguir viva.
+    let elegido = con(|u| {
         let Trabajo::Galeria(g) = &u.trabajo else { return None };
         let &idx = g.filtrados.get(g.elegido)?;
-        let ruta = g.todos.get(idx)?.ruta.clone();
-        std::fs::remove_file(&ruta).ok()?;
-        Some(ruta)
-    })
-    .flatten();
+        Some(g.todos.get(idx)?.ruta.clone())
+    });
+    let borrado = elegido.flatten().filter(|r| a_la_papelera(hwnd, r));
     if borrado.is_some() {
         recargar_galeria(hwnd);
-        decir(hwnd, "Clip eliminado", false);
+        decir(hwnd, "Clip enviado a la papelera", false);
     } else {
-        decir(hwnd, "No hay ningún clip seleccionado para borrar", true);
+        decir(hwnd, "No se borró ningún clip", true);
     }
+}
+
+/// Manda el archivo a la papelera. Si ese disco no tiene, Windows pregunta antes de borrarlo.
+fn a_la_papelera(hwnd: HWND, ruta: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    // La lista de archivos acaba en dos ceros.
+    let lista: Vec<u16> = ruta.as_os_str().encode_wide().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(lista.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_WANTNUKEWARNING).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() && !ruta.exists() }
 }
 
 // --- Escuadra: unión ---
@@ -773,7 +918,10 @@ fn orden(hwnd: HWND, id: usize) {
         Trabajo::Galeria(_) => 2,
     })
     .unwrap_or(0);
-    let ocupado = con(|u| matches!(&u.trabajo, Trabajo::Unir(t) if t.hilo.is_some())) == Some(true);
+    let ocupado = con(|u| {
+        matches!(&u.trabajo, Trabajo::Unir(t) if t.hilo.is_some())
+            || (u.tarea.is_some() && id != ID_DISCORD)
+    }) == Some(true);
     if ocupado {
         return;
     }
@@ -788,11 +936,18 @@ fn orden(hwnd: HWND, id: usize) {
         ID_PLAY => alternar_preview(hwnd),
         ID_FAV => alternar_favorito_galeria(hwnd),
         ID_BORRAR_GAL => borrar_de_galeria(hwnd),
-        ID_SOLO_FAV => {
-            let marcado = unsafe { IsDlgButtonChecked(hwnd, ID_SOLO_FAV as i32) == BST_CHECKED.0 };
+        ID_DISCORD => para_discord(hwnd),
+        ID_SOLO_FAV | ID_POR_REVISAR => {
+            // Los dos filtros se excluyen.
+            let otro = if id == ID_SOLO_FAV { ID_POR_REVISAR } else { ID_SOLO_FAV };
+            let marcado = unsafe {
+                let _ = CheckDlgButton(hwnd, otro as i32, BST_UNCHECKED);
+                IsDlgButtonChecked(hwnd, id as i32) == BST_CHECKED.0
+            };
             con(|u| {
                 if let Trabajo::Galeria(g) = &mut u.trabajo {
-                    g.solo_favoritos = marcado;
+                    g.solo_favoritos = marcado && id == ID_SOLO_FAV;
+                    g.por_revisar = marcado && id == ID_POR_REVISAR;
                     g.elegido = 0;
                     g.desplazamiento = 0;
                     g.aplicar_filtro();
@@ -934,7 +1089,7 @@ fn pintar(dc: HDC, hwnd: HWND, u: &Ui) {
             let discord = if est_mb <= 9.8 {
                 format!("Quedan {}  •  ~{est_mb:.1} MB (Entra en Discord <10 MB)", tiempo(r.hasta - r.desde))
             } else {
-                format!("Quedan {}  •  ~{est_mb:.1} MB (Pasa de 10 MB en Discord gratis)", tiempo(r.hasta - r.desde))
+                format!("Quedan {}  •  ~{est_mb:.1} MB (Para Discord gratis, usa Discord 10 MB)", tiempo(r.hasta - r.desde))
             };
             let col_est = if est_mb <= 9.8 { ORO } else { AMBAR };
             texto(dc, e.caja(126, y, 508, 20), &discord, e.chica, col_est, DT_CENTER);
@@ -991,7 +1146,7 @@ fn pintar(dc: HDC, hwnd: HWND, u: &Ui) {
                 texto(
                     dc,
                     e.caja(34, 210, 300, 30),
-                    "Todavía no hay clips aquí",
+                    if g.por_revisar { "No queda ningún momento por revisar" } else { "Todavía no hay clips aquí" },
                     e.normal,
                     SUAVE,
                     DT_CENTER,
@@ -1035,7 +1190,7 @@ fn pintar(dc: HDC, hwnd: HWND, u: &Ui) {
                     let aviso_dc = if it.mb <= 9.8 {
                         "Listo para pegar directo en Discord gratis (< 10 MB)"
                     } else {
-                        "Supera 10 MB: usa Recortar si quieres enviarlo por Discord gratis"
+                        "Supera 10 MB: en Recortar puedes dejarlo listo para Discord"
                     };
                     texto(
                         dc,
@@ -1218,7 +1373,7 @@ unsafe extern "system" fn proceso(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if n.dwDrawStage == CDDS_PREERASE || n.dwDrawStage == CDDS_PREPAINT {
                     if let Some(e) = con(|u| u.estilo) {
                         let tipo = match n.hdr.idFrom {
-                            ID_VOZ | ID_SOLO_FAV => Control::Interruptor { en_tarjeta: false },
+                            ID_VOZ | ID_SOLO_FAV | ID_POR_REVISAR => Control::Interruptor { en_tarjeta: false },
                             ID_GUARDAR | ID_UNIR => Control::Principal(None, false),
                             ID_COPIAR if con(|u| matches!(u.trabajo, Trabajo::Galeria(_))) == Some(true) => {
                                 Control::Principal(None, false)
@@ -1241,10 +1396,10 @@ unsafe extern "system" fn proceso(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return LRESULT(1),
         WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_MOUSEWHEEL => raton(hwnd, msg, wp, lp),
         WM_TIMER => {
-            if wp.0 == 2 {
-                paso_preview(hwnd);
-            } else {
-                mirar_union(hwnd);
+            match wp.0 {
+                2 => paso_preview(hwnd),
+                3 => mirar_tarea(hwnd),
+                _ => mirar_union(hwnd),
             }
         }
         WM_DPICHANGED => {
@@ -1258,6 +1413,10 @@ unsafe extern "system" fn proceso(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             detener_preview(hwnd);
+            if let Some(t) = con(|u| u.tarea.take()).flatten() {
+                t.cancelar.store(true, Ordering::Relaxed);
+                let _ = t.hilo.join();
+            }
             let hilo = con(|u| match &mut u.trabajo {
                 Trabajo::Unir(t) => {
                     t.cancelar.store(true, Ordering::Relaxed);
@@ -1343,7 +1502,7 @@ fn ejecutar(
         let carpeta = cfg.carpeta;
         UI.with(|u| {
             *u.borrow_mut() =
-                Some(Ui { estilo, controles, trabajo, carpeta, mensaje: Default::default() })
+                Some(Ui { estilo, controles, trabajo, tarea: None, carpeta, mensaje: Default::default() })
         });
         let _ = CheckDlgButton(hwnd, ID_VOZ as i32, BST_CHECKED);
         colocar(hwnd);
@@ -1378,12 +1537,13 @@ pub fn recortar(ruta: PathBuf) -> Result<()> {
         .or_else(|| ultimo_clip(&Config::cargar().carpeta));
     let y = 518;
     let botones = [
-        ("Otro clip", BS_PUSHBUTTON, ID_OTRO, [24, y, 88, 34]),
-        ("▶ Previsualizar", BS_PUSHBUTTON, ID_PLAY, [118, y, 126, 34]),
-        ("Incluir mi voz", BS_AUTOCHECKBOX, ID_VOZ, [254, y + 4, 140, 26]),
-        ("Ver entero", BS_PUSHBUTTON, ID_VER, [398, y, 90, 34]),
-        ("Copiar", BS_PUSHBUTTON, ID_COPIAR, [494, y, 88, 34]),
-        ("Guardar recorte", BS_PUSHBUTTON, ID_GUARDAR, [588, y, 148, 34]),
+        ("Otro clip", BS_PUSHBUTTON, ID_OTRO, [24, y, 84, 34]),
+        ("▶ Previsualizar", BS_PUSHBUTTON, ID_PLAY, [114, y, 126, 34]),
+        ("Mi voz", BS_AUTOCHECKBOX, ID_VOZ, [250, y + 4, 92, 26]),
+        ("Ver entero", BS_PUSHBUTTON, ID_VER, [348, y, 90, 34]),
+        ("Copiar", BS_PUSHBUTTON, ID_COPIAR, [444, y, 72, 34]),
+        ("Discord 10 MB", BS_PUSHBUTTON, ID_DISCORD, [522, y, 118, 34]),
+        ("Guardar", BS_PUSHBUTTON, ID_GUARDAR, [646, y, 90, 34]),
     ];
     ejecutar(w!("Recortar clip"), ALTO_RECORTAR, Trabajo::Recortar(None), &botones, |hwnd| {
         unsafe {
@@ -1435,10 +1595,12 @@ pub fn galeria() -> Result<()> {
         elegido: 0,
         desplazamiento: 0,
         solo_favoritos: false,
+        por_revisar: false,
         miniatura: None,
     };
     let botones = [
-        ("Solo ★ favoritos", BS_AUTOCHECKBOX, ID_SOLO_FAV, [356, 18, 175, 26]),
+        ("★ Favoritos", BS_AUTOCHECKBOX, ID_SOLO_FAV, [356, 18, 124, 26]),
+        ("Por revisar", BS_AUTOCHECKBOX, ID_POR_REVISAR, [486, 18, 126, 26]),
         ("Abrir carpeta", BS_PUSHBUTTON, ID_ABRIR, [618, 14, 118, 30]),
         ("Copiar (Discord)", BS_PUSHBUTTON, ID_COPIAR, [356, 356, 186, 34]),
         ("Recortar", BS_PUSHBUTTON, ID_RECORTAR_GAL, [550, 356, 186, 34]),

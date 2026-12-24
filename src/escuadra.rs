@@ -1,7 +1,7 @@
 //! Escuadra en red local (UDP) y por Internet (relé HTTPS saliente por puerto 443).
 //!
-//! Solo viajan avisos diminutos firmados con HMAC-SHA256, nunca video.
-//! El código de la escuadra no se envía: de él sale una clave (PBKDF2 200.000 vueltas) que firma
+//! Solo viajan avisos diminutos cifrados con AES-256-GCM, nunca video.
+//! El código de la escuadra no se envía: de él sale una clave (PBKDF2 200.000 vueltas) que cifra
 //! cada mensaje y deriva el identificador secreto del canal de Internet, de modo que funciona
 //! automáticamente incluso detrás de CGNAT, NAT simétrico y firewalls sin abrir puertos ni usar VPN.
 
@@ -21,7 +21,9 @@ const PUERTOS: std::ops::Range<u16> = 47801..47805;
 const LETRAS: &[u8] = b"23456789ABCDEFGHJKMNPQRSTUVWXYZ";
 const MAXIMO: usize = 16;
 const FIRMA: usize = 16;
-const CABECERA: &[u8] = b"INST\x01";
+const CABECERA: &[u8] = b"INST\x02";
+const NONCE: usize = 12;
+const SELLO: usize = 16;
 const STUN_COOKIE: u32 = 0x2112_A442;
 
 const HOLA: u8 = 1;
@@ -125,7 +127,7 @@ pub struct Escuadra {
     reloj: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
-fn aleatorio(b: &mut [u8]) -> bool {
+pub fn aleatorio(b: &mut [u8]) -> bool {
     unsafe { BCryptGenRandom(None, b, BCRYPT_USE_SYSTEM_PREFERRED_RNG).is_ok() }
 }
 
@@ -183,13 +185,51 @@ fn clave_de(codigo: &str) -> Option<[u8; 32]> {
     r.is_ok().then_some(k)
 }
 
-fn firmar(clave: &[u8; 32], datos: &[u8]) -> Option<[u8; FIRMA]> {
+fn derivar(clave: &[u8; 32], datos: &[u8]) -> Option<[u8; 32]> {
     let mut h = [0u8; 32];
     let r = unsafe { BCryptHash(hmac(), Some(clave), datos, &mut h) };
-    r.is_ok().then(|| h[..FIRMA].try_into().unwrap())
+    r.is_ok().then_some(h)
 }
 
-fn a_hex(datos: &[u8]) -> String {
+fn firmar(clave: &[u8; 32], datos: &[u8]) -> Option<[u8; FIRMA]> {
+    derivar(clave, datos)?[..FIRMA].try_into().ok()
+}
+
+/// AES-256-GCM. Al cifrar escribe el sello; al descifrar lo comprueba y, si no cuadra, no hay datos.
+fn aes(clave: &[u8; 32], nonce: &[u8], sello: &mut [u8; SELLO], datos: &[u8], cifrar: bool) -> Option<Vec<u8>> {
+    let secreto = derivar(clave, b"instante-cifrado-v2")?;
+    let (mut nonce, mut cabecera) = (nonce.to_vec(), CABECERA.to_vec());
+    let info = BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO {
+        cbSize: size_of::<BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO>() as u32,
+        dwInfoVersion: BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
+        pbNonce: nonce.as_mut_ptr(),
+        cbNonce: nonce.len() as u32,
+        pbAuthData: cabecera.as_mut_ptr(),
+        cbAuthData: cabecera.len() as u32,
+        pbTag: sello.as_mut_ptr(),
+        cbTag: SELLO as u32,
+        ..Default::default()
+    };
+    let extra = Some(&info as *const _ as *const c_void);
+    let mut salida = vec![0u8; datos.len()];
+    let mut n = 0;
+    let r = unsafe {
+        let mut k = BCRYPT_KEY_HANDLE::default();
+        if BCryptGenerateSymmetricKey(BCRYPT_AES_GCM_ALG_HANDLE, &mut k, None, &secreto, 0).is_err() {
+            return None;
+        }
+        let r = if cifrar {
+            BCryptEncrypt(k, Some(datos), extra, None, Some(&mut salida), &mut n, BCRYPT_FLAGS(0))
+        } else {
+            BCryptDecrypt(k, Some(datos), extra, None, Some(&mut salida), &mut n, BCRYPT_FLAGS(0))
+        };
+        let _ = BCryptDestroyKey(k);
+        r
+    };
+    (r.is_ok() && n as usize == datos.len()).then_some(salida)
+}
+
+pub fn a_hex(datos: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(datos.len() * 2);
     for &b in datos {
@@ -214,28 +254,30 @@ fn de_hex(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Cabecera, número de un solo uso, sello y contenido cifrado. Vacío si Windows falla.
 fn cerrar_mensaje(clave: &[u8; 32], tipo: u8, id: u64, cuerpo: &[u8]) -> Vec<u8> {
-    let mut m = CABECERA.to_vec();
-    m.push(tipo);
-    m.extend_from_slice(&id.to_le_bytes());
-    m.extend_from_slice(cuerpo);
-    let f = firmar(clave, &m).unwrap_or_default();
-    m.extend_from_slice(&f);
-    m
+    let mut claro = vec![tipo];
+    claro.extend_from_slice(&id.to_le_bytes());
+    claro.extend_from_slice(cuerpo);
+    let (mut nonce, mut sello) = ([0u8; NONCE], [0u8; SELLO]);
+    // Repetir el número rompería el cifrado: sin azar no se envía nada.
+    if !aleatorio(&mut nonce) {
+        return vec![];
+    }
+    let Some(cifrado) = aes(clave, &nonce, &mut sello, &claro, true) else { return vec![] };
+    [CABECERA, &nonce, &sello, &cifrado].concat()
 }
 
-fn abrir_mensaje<'a>(clave: &[u8; 32], m: &'a [u8]) -> Option<(u8, u64, &'a [u8])> {
-    let inicio = CABECERA.len() + 9;
-    if m.len() < inicio + FIRMA || !m.starts_with(CABECERA) {
+fn abrir_mensaje(clave: &[u8; 32], m: &[u8]) -> Option<(u8, u64, Vec<u8>)> {
+    let resto = m.strip_prefix(CABECERA)?;
+    if resto.len() < NONCE + SELLO + 9 {
         return None;
     }
-    let (datos, firma) = m.split_at(m.len() - FIRMA);
-    let buena = firmar(clave, datos)?;
-    if buena.iter().zip(firma).fold(0, |a, (x, y)| a | (x ^ y)) != 0 {
-        return None;
-    }
-    let id = u64::from_le_bytes(datos[CABECERA.len() + 1..inicio].try_into().ok()?);
-    Some((datos[CABECERA.len()], id, &datos[inicio..]))
+    let (nonce, resto) = resto.split_at(NONCE);
+    let (sello, cifrado) = resto.split_at(SELLO);
+    let claro = aes(clave, nonce, &mut sello.try_into().ok()?, cifrado, false)?;
+    let id = u64::from_le_bytes(claro[1..9].try_into().ok()?);
+    Some((claro[0], id, claro[9..].to_vec()))
 }
 
 fn entero(d: &[u8], n: usize) -> Option<i64> {
@@ -354,7 +396,7 @@ fn escuchar_internet_ruta(canal: &str) -> HSTRING {
 }
 
 /// Código HTTP de una respuesta ya recibida; 0 si no se puede leer.
-unsafe fn codigo_http(req: *mut c_void) -> u32 {
+pub unsafe fn codigo_http(req: *mut c_void) -> u32 {
     let mut status = 0u32;
     let mut sz = size_of::<u32>() as u32;
     let _ = WinHttpQueryHeaders(
@@ -375,7 +417,7 @@ fn publicar_https(canal: &str, datos: &[u8]) -> u32 {
     let ruta = HSTRING::from(format!("/{canal}"));
     unsafe {
         let sesion = WinHttpOpen(
-            w!("Instante/0.3"),
+            w!("Instante"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
@@ -461,7 +503,7 @@ impl Escuadra {
         let solo_local = red.local;
         let codigo = leer_codigo(codigo).ok_or("Ese código no es válido")?;
         let clave = clave_de(&codigo).ok_or("Windows no pudo preparar la clave")?;
-        let canal_hash = firmar(&clave, b"instante-rele-internet-v1").unwrap_or_default();
+        let canal_hash = firmar(&clave, b"instante-rele-internet-v2").unwrap_or_default();
         let canal_internet = format!("instante-{}", a_hex(&canal_hash));
 
         let yo = if solo_local { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
@@ -693,7 +735,7 @@ impl Escuadra {
         while self.activa.load(Ordering::Relaxed) {
             unsafe {
                 let sesion = WinHttpOpen(
-                    w!("Instante/0.3"),
+                    w!("Instante"),
                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                     PCWSTR::null(),
                     PCWSTR::null(),
@@ -839,6 +881,7 @@ impl Escuadra {
         al_guardar: &Arc<Mutex<Box<dyn Fn(Evento) + Send>>>,
     ) {
         let Some((tipo, id, d)) = abrir_mensaje(&self.clave, buf) else { return };
+        let d = &d[..];
         if id == self.id {
             return;
         }
@@ -1053,10 +1096,16 @@ mod pruebas {
     fn firma() {
         let (a, b) = (clave_de("ABCD-EFGH").unwrap(), clave_de("ABCD-EFGJ").unwrap());
         let mut m = cerrar_mensaje(&a, GUARDAR, 7, b"hola");
-        assert_eq!(abrir_mensaje(&a, &m), Some((GUARDAR, 7, &b"hola"[..])));
+        assert_eq!(abrir_mensaje(&a, &m), Some((GUARDAR, 7, b"hola".to_vec())));
+        assert!(!m.windows(4).any(|w| w == b"hola"), "el contenido va cifrado");
+        assert_ne!(m, cerrar_mensaje(&a, GUARDAR, 7, b"hola"), "cada mensaje es distinto");
         assert_eq!(abrir_mensaje(&b, &m), None);
-        m[15] ^= 1;
-        assert_eq!(abrir_mensaje(&a, &m), None);
+        for i in 0..m.len() {
+            m[i] ^= 1;
+            assert_eq!(abrir_mensaje(&a, &m), None, "byte {i} cambiado");
+            m[i] ^= 1;
+        }
+        assert!(abrir_mensaje(&a, &m).is_some());
         assert_eq!(abrir_mensaje(&a, b"INST"), None);
     }
 
@@ -1183,7 +1232,7 @@ mod pruebas {
     fn rele_https_internet_en_vivo() {
         let codigo = codigo_nuevo().unwrap();
         let clave = clave_de(&codigo).unwrap();
-        let canal = format!("instante-{}", a_hex(&firmar(&clave, b"instante-rele-internet-v1").unwrap()));
+        let canal = format!("instante-{}", a_hex(&firmar(&clave, b"instante-rele-internet-v2").unwrap()));
         let (tx, rx) = channel();
         let canal_sub = canal.clone();
         let activo = Arc::new(AtomicBool::new(true));
@@ -1241,6 +1290,6 @@ mod pruebas {
         assert_eq!(publicar_https(&canal, &msg), 200);
         let recibido = rx.recv_timeout(Duration::from_secs(6)).unwrap();
         activo.store(false, Ordering::Relaxed);
-        assert_eq!(abrir_mensaje(&clave, &recibido), Some((HOLA, 42, &b"Amigo"[..])));
+        assert_eq!(abrir_mensaje(&clave, &recibido), Some((HOLA, 42, b"Amigo".to_vec())));
     }
 }

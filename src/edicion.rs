@@ -232,9 +232,9 @@ struct Mezcla {
 }
 
 impl Mezcla {
-    fn nueva(w: &IMFSinkWriter, fuentes: Vec<(Pcm, i64)>, duracion: i64) -> Result<Mezcla> {
+    fn nueva(w: &IMFSinkWriter, fuentes: Vec<(Pcm, i64)>, duracion: i64, calidad: u32) -> Result<Mezcla> {
         unsafe {
-            let pista = w.AddStream(&tipo_audio(&MFAudioFormat_AAC, BYTES_POR_SEGUNDO)?)?;
+            let pista = w.AddStream(&tipo_audio(&MFAudioFormat_AAC, calidad)?)?;
             let pcm = tipo_audio(&MFAudioFormat_PCM, HERCIOS * BLOQUE)?;
             pcm.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, BLOQUE)?;
             w.SetInputMediaType(pista, &pcm, None)?;
@@ -274,7 +274,7 @@ pub fn exportar(c: &Clip, destino: &Path, desde: i64, hasta: i64, voz: bool) -> 
         let mut directo = None;
         if voz && c.tiene_voz() {
             let f = c.audios.iter().map(|&a| Pcm::nuevo(&c.ruta, a, desde));
-            mezcla = Some(Mezcla::nueva(&w, f.collect::<Result<_>>()?, hasta - desde)?);
+            mezcla = Some(Mezcla::nueva(&w, f.collect::<Result<_>>()?, hasta - desde, BYTES_POR_SEGUNDO)?);
         } else if let Some(&a) = c.audios.first() {
             let l = Lector::nuevo(&c.ruta, a, None)?;
             let t = l.lector.GetNativeMediaType(a, 0)?;
@@ -325,6 +325,133 @@ pub fn exportar(c: &Clip, destino: &Path, desde: i64, hasta: i64, voz: bool) -> 
             return Err(fallo("ese tramo no tiene imagen"));
         }
         sonido(hasta)?;
+        w.Finalize()
+    }
+}
+
+/// Sonido de los videos que se comprimen: 96 kbps.
+const SONIDO_LIGERO: u32 = 12_000;
+/// Por debajo de esto la imagen ya no se entiende.
+const VIDEO_MINIMO: f64 = 350_000.0;
+
+/// Altura y fotogramas por segundo que se ven bien con esos bits por segundo.
+fn calidad_para(bps: f64, alto: u32, fps: f64) -> (u32, u32) {
+    let tope = match bps as u32 {
+        4_500_000.. => 1080,
+        1_800_000.. => 720,
+        900_000.. => 540,
+        _ => 360,
+    };
+    (alto.min(tope), if fps > 45.0 && bps >= 4_000_000.0 { 60 } else { 30 })
+}
+
+/// Vuelve a comprimir el tramo para que el archivo no pase de `tope` bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn comprimir(
+    c: &Clip,
+    destino: &Path,
+    desde: i64,
+    hasta: i64,
+    voz: bool,
+    tope: u64,
+    progreso: impl Fn(f64),
+    cancelar: &AtomicBool,
+) -> Result<()> {
+    let segundos = (hasta - desde).max(1) as f64 / SEGUNDO as f64;
+    let sonido = if c.audios.is_empty() { 0.0 } else { SONIDO_LIGERO as f64 * 8.0 };
+    // Algo menos que el tope: el MP4 también ocupa, y el compresor no acierta exacto.
+    let mut util = tope as f64 * 0.94;
+    let mut alto = c.alto;
+    for intento in 0..5 {
+        let bps = util * 8.0 / segundos - sonido;
+        if bps < VIDEO_MINIMO && intento > 0 {
+            break;
+        }
+        if bps < VIDEO_MINIMO {
+            let maximo = tope as f64 * 0.94 * 8.0 / (VIDEO_MINIMO + sonido);
+            return Err(fallo(&format!("el tramo es muy largo: deja menos de {maximo:.0} s")));
+        }
+        comprimir_a(c, destino, (desde, hasta), voz, bps, alto, &progreso, cancelar)?;
+        let ocupa = std::fs::metadata(destino).map_or(u64::MAX, |m| m.len());
+        if ocupa <= tope {
+            return Ok(());
+        }
+        #[cfg(test)]
+        println!("intento {intento}: {ocupa} bytes de {tope}");
+        util *= tope as f64 / ocupa as f64 * 0.93;
+        // Si pedir menos bits no bastó, el compresor está en su mínimo: toca reducir la imagen.
+        if intento > 0 {
+            alto = (calidad_para(bps, alto, c.fps).0 * 3 / 4).max(240).min(c.alto);
+        }
+    }
+    Err(fallo("no se pudo bajar de tamaño: prueba un tramo más corto"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn comprimir_a(
+    c: &Clip,
+    destino: &Path,
+    (desde, hasta): (i64, i64),
+    voz: bool,
+    bps: f64,
+    alto: u32,
+    progreso: &impl Fn(f64),
+    cancelar: &AtomicBool,
+) -> Result<()> {
+    let (alto, fps) = calidad_para(bps, alto, c.fps);
+    let (an, al) = c.encajar(c.ancho, alto);
+    let paso = SEGUNDO / fps as i64;
+    unsafe {
+        let a = atributos(&[&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS])?;
+        let w = MFCreateSinkWriterFromURL(&HSTRING::from(destino.as_os_str()), None, &a)?;
+        let f = Formato { ancho: an, alto: al, fps, bitrate: bps as u32 };
+        let pv = w.AddStream(&tipo_video(&MFVideoFormat_H264, f)?)?;
+        w.SetInputMediaType(pv, &tipo_video(&MFVideoFormat_NV12, f)?, None)?;
+        let pistas = if voz { &c.audios[..] } else { &c.audios[..c.audios.len().min(1)] };
+        let mut mezcla = None;
+        if !pistas.is_empty() {
+            let f = pistas.iter().map(|&p| Pcm::nuevo(&c.ruta, p, desde));
+            mezcla = Some(Mezcla::nueva(&w, f.collect::<Result<_>>()?, hasta - desde, SONIDO_LIGERO)?);
+        }
+        w.BeginWriting()?;
+
+        let lector = c.imagenes(&MFVideoFormat_NV12, an, al)?;
+        lector.ir_a(desde)?;
+        let tam = (an * al * 3 / 2) as usize;
+        let (mut imagen, mut siguiente, mut escritos) = (vec![], 0i64, 0u32);
+        while let Some((t, s)) = lector.leer()? {
+            if cancelar.load(Ordering::Relaxed) {
+                return Err(fallo("cancelado"));
+            }
+            if t >= hasta {
+                break;
+            }
+            // Se descartan los fotogramas que sobran al bajar de 60 a 30.
+            let local = t - desde;
+            if local < -SEGUNDO / 1000 || local + paso / 4 < siguiente {
+                continue;
+            }
+            copiar_datos(&s, &mut imagen)?;
+            if imagen.len() < tam {
+                return Err(fallo("Windows entregó una imagen con otro tamaño"));
+            }
+            let local = local.max(0);
+            if let Some(m) = &mut mezcla {
+                m.hasta(&w, local)?;
+            }
+            w.WriteSample(pv, &muestra(&imagen[..tam], local, paso)?)?;
+            siguiente = if local > siguiente + paso { local + paso } else { siguiente + paso };
+            escritos += 1;
+            if escritos % 10 == 0 {
+                progreso(local as f64 / (hasta - desde) as f64);
+            }
+        }
+        if escritos == 0 {
+            return Err(fallo("ese tramo no tiene imagen"));
+        }
+        if let Some(m) = &mut mezcla {
+            m.hasta(&w, i64::MAX)?;
+        }
         w.Finalize()
     }
 }
@@ -473,7 +600,7 @@ pub fn unir(
             (Some(c), Some(a)) if !c.audios.is_empty() => {
                 let desde = a.saltar * 10_000;
                 let f = c.audios.iter().map(|&p| Pcm::nuevo(&c.ruta, p, desde));
-                Some(Mezcla::nueva(&escritor, f.collect::<Result<_>>()?, duracion)?)
+                Some(Mezcla::nueva(&escritor, f.collect::<Result<_>>()?, duracion, BYTES_POR_SEGUNDO)?)
             }
             _ => None,
         };
@@ -580,6 +707,12 @@ mod pruebas {
     /// Video de 6 s cuya luz dice la hora, que empieza `antes` ms antes del momento común.
     /// Lleva un chasquido en el segundo 3 de la primera pista y en el 4 de la segunda.
     fn fabricar(ruta: &Path, antes: i64) {
+        fabricar_con(ruta, antes, false)
+    }
+
+    /// Con `ruido`, bloques al azar que cambian en cada imagen: más difícil que cualquier juego.
+    fn fabricar_con(ruta: &Path, antes: i64, ruido: bool) {
+        let mut azar = 1u32;
         let f = Formato { ancho: 640, alto: 360, fps: 30, bitrate: 2_000_000 };
         unsafe {
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(ruta.as_os_str()), None, None).unwrap();
@@ -599,6 +732,17 @@ mod pruebas {
             for i in 0..180i64 {
                 let t = i * SEGUNDO / 30;
                 let mut d = vec![luz(t / 10_000 - antes); 640 * 360];
+                if ruido {
+                    let bloques: Vec<u8> = (0..40 * 23)
+                        .map(|_| {
+                            azar = azar.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (azar >> 24) as u8
+                        })
+                        .collect();
+                    for (i, p) in d.iter_mut().enumerate() {
+                        *p = bloques[i / 640 / 16 * 40 + i % 640 / 16];
+                    }
+                }
                 d.resize(640 * 540, 128);
                 w.WriteSample(v, &muestra(&d, t, SEGUNDO / 30).unwrap()).unwrap();
                 for (a, golpe) in pistas {
@@ -656,6 +800,55 @@ mod pruebas {
         assert!(hay.len() == 1 && (hay[0] - quiere[0]).abs() < 600);
         drop((c, r));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn comprime_sin_pasarse() {
+        preparar();
+        let base = std::env::temp_dir().join(format!("instante-d{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let (liso, ruido, sale) = (base.join("a.mp4"), base.join("b.mp4"), base.join("c.mp4"));
+        let sigue = AtomicBool::new(false);
+        fabricar(&liso, 0);
+        let c = Clip::abrir(&liso).unwrap();
+        let desde = c.clave_cercana(2 * SEGUNDO);
+        let largo = 5 * SEGUNDO - desde;
+        comprimir(&c, &sale, desde, 5 * SEGUNDO, true, 400_000, |_| (), &sigue).unwrap();
+        assert!(std::fs::metadata(&sale).unwrap().len() <= 400_000);
+        let r = Clip::abrir(&sale).unwrap();
+        assert!((r.duracion - largo).abs() < SEGUNDO / 10, "dura {}", r.duracion);
+        assert!(!r.tiene_voz(), "queda una sola pista, ya mezclada");
+        let quiere = [3, 4].map(|x| aac::posicion(x * SEGUNDO - desde));
+        let hay = golpes(&r, 0);
+        assert!(hay.len() == 2 && hay.iter().zip(quiere).all(|(h, q)| (h - q).abs() < 600), "{hay:?}");
+        let (_, s) = r.imagenes(&MFVideoFormat_NV12, 640, 360).unwrap().leer().unwrap().unwrap();
+        let mut d = vec![];
+        copiar_datos(&s, &mut d).unwrap();
+        assert!(d[640 * 180 + 320].abs_diff(luz(desde / 10_000)) <= 6);
+
+        fabricar_con(&ruido, 0, true);
+        let c = Clip::abrir(&ruido).unwrap();
+        let antes = std::fs::metadata(&ruido).unwrap().len();
+        comprimir(&c, &sale, 0, c.duracion, false, 600_000, |_| (), &sigue).unwrap();
+        let queda = std::fs::metadata(&sale).unwrap().len();
+        println!("ruido: de {antes} a {queda} bytes");
+        assert!(antes > 600_000 && queda <= 600_000);
+
+        let e = comprimir(&c, &sale, 0, c.duracion, false, 100_000, |_| (), &sigue).unwrap_err();
+        assert!(e.message().contains("muy largo"), "{e}");
+        sigue.store(true, Ordering::Relaxed);
+        let e = comprimir(&c, &sale, 0, c.duracion, false, 600_000, |_| (), &sigue).unwrap_err();
+        assert!(e.message().contains("cancelado"), "{e}");
+        drop((c, r));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn elige_calidad() {
+        assert_eq!(calidad_para(6e6, 1440, 60.0), (1080, 60));
+        assert_eq!(calidad_para(2.3e6, 1080, 60.0), (720, 30));
+        assert_eq!(calidad_para(4e5, 1080, 60.0), (360, 30));
+        assert_eq!(calidad_para(6e6, 480, 30.0), (480, 30));
     }
 
     #[test]

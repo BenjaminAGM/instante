@@ -4,7 +4,7 @@ use crate::config::{carpeta_datos, Config};
 use crate::dibujo::*;
 use crate::motor::{App, WM_AJUSTES, WM_AVISO};
 use crate::tecla::Tecla;
-use crate::{aviso, captura, escuadra, jugadas};
+use crate::{aviso, captura, escuadra, version};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -53,6 +53,7 @@ const ID_SOLO_AUDIO_JUEGO: usize = 119;
 const ID_MEZCLAR_VOZ: usize = 140;
 const ID_POR_JUEGO: usize = 141;
 const ID_AUTO_LIMPIAR: usize = 142;
+const ID_VERSION: usize = 143;
 
 const ID_CREAR: usize = 120;
 const ID_UNIR: usize = 121;
@@ -70,11 +71,18 @@ const ID_TECLA: usize = 131;
 const ID_PANTALLA: usize = 132;
 const ID_ELEGIR: usize = 133;
 const ID_UNIR_CLIPS: usize = 134;
+const ID_TECLA_MARCA: usize = 135;
 
 const ID_MONITOR: usize = 600;
 const ID_INTRO: usize = 1;
 const ID_MOSTRAR: usize = 201;
 pub const ID_SALIR: usize = 202;
+const ID_BAJAR: usize = 203;
+
+/// Teclas globales: guardar el clip y marcar el momento.
+const TECLA_GUARDAR: i32 = 1;
+const TECLA_MARCAR: i32 = 2;
+const PIE: i32 = 516;
 
 // Grupos de opciones tipo radio
 const G_PERFIL: usize = 300;
@@ -126,7 +134,8 @@ struct Ui {
     estilo: Estilo,
     controles: Vec<(HWND, [i32; 4], usize)>,
     pagina: usize,
-    pidiendo_tecla: bool,
+    /// Cuál de las dos teclas se está eligiendo; 0 es ninguna.
+    pidiendo_tecla: i32,
     icono: HICON,
     taskbar_creada: u32,
 }
@@ -138,7 +147,7 @@ fn con_ui<R>(f: impl FnOnce(&Ui) -> R) -> Option<R> {
 }
 
 fn es_interruptor(id: usize) -> bool {
-    (110..=119).contains(&id) || (140..=142).contains(&id)
+    (110..=119).contains(&id) || (140..=143).contains(&id)
 }
 
 pub fn estilos_visuales() {
@@ -293,9 +302,15 @@ fn mostrar_ajustes(hwnd: HWND, app: &App) {
                 let _ = InvalidateRect(h, None, false);
             }
         }
-        let pidiendo = con_ui(|u| u.pidiendo_tecla) == Some(true);
-        let t = if pidiendo { "Pulsa la nueva tecla".into() } else { c.tecla.to_string() };
-        let _ = SetDlgItemTextW(hwnd, ID_TECLA as i32, &HSTRING::from(t));
+        let pidiendo = con_ui(|u| u.pidiendo_tecla).unwrap_or(0);
+        let marca = c.tecla_marca.map_or("Sin elegir".into(), |t| t.to_string());
+        for (id, cual, t) in [
+            (ID_TECLA, TECLA_GUARDAR, c.tecla.to_string()),
+            (ID_TECLA_MARCA, TECLA_MARCAR, marca),
+        ] {
+            let t = if pidiendo == cual { "Pulsa la tecla".into() } else { t };
+            let _ = SetDlgItemTextW(hwnd, id as i32, &HSTRING::from(t));
+        }
         let _ = SetDlgItemTextW(hwnd, ID_PANTALLA as i32, &HSTRING::from(nombre_pantalla(&c.pantalla)));
         let _ = InvalidateRect(hwnd, None, false);
     }
@@ -426,7 +441,8 @@ fn herramienta(app: &App, args: &[&std::ffi::OsStr]) {
 }
 
 fn capturar_tecla(hwnd: HWND, vk: u16) -> bool {
-    if con_ui(|u| u.pidiendo_tecla) != Some(true) {
+    let cual = con_ui(|u| u.pidiendo_tecla).unwrap_or(0);
+    if cual == 0 {
         return false;
     }
     let abajo = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
@@ -438,22 +454,38 @@ fn capturar_tecla(hwnd: HWND, vk: u16) -> bool {
     let fin = || {
         UI.with(|u| {
             if let Some(u) = u.borrow_mut().as_mut() {
-                u.pidiendo_tecla = false;
+                u.pidiendo_tecla = 0;
             }
         })
     };
     if vk == VK_ESCAPE.0 {
         fin();
         registrar_tecla(hwnd, &app);
+    } else if cual == TECLA_MARCAR && vk == VK_DELETE.0 {
+        fin();
+        {
+            let mut c = app.config.lock().unwrap();
+            c.tecla_marca = None;
+            c.guardar();
+        }
+        registrar_tecla(hwnd, &app);
     } else {
         let t = Tecla { alt: abajo(VK_MENU), ctrl: abajo(VK_CONTROL), mayus: abajo(VK_SHIFT), vk };
-        match t.problema() {
+        let repetida = {
+            let c = app.config.lock().unwrap();
+            if cual == TECLA_MARCAR { c.tecla == t } else { c.tecla_marca == Some(t) }
+        };
+        match t.problema().or(repetida.then_some("Esa ya la usas: elige otra")) {
             Some(p) => app.avisar(p.into(), true),
             None => {
                 fin();
                 {
                     let mut c = app.config.lock().unwrap();
-                    c.tecla = t;
+                    if cual == TECLA_MARCAR {
+                        c.tecla_marca = Some(t);
+                    } else {
+                        c.tecla = t;
+                    }
                     c.guardar();
                 }
                 registrar_tecla(hwnd, &app);
@@ -465,15 +497,34 @@ fn capturar_tecla(hwnd: HWND, vk: u16) -> bool {
 }
 
 fn registrar_tecla(hwnd: HWND, app: &App) {
-    let tecla = app.config.lock().unwrap().tecla;
+    let (tecla, marca) = {
+        let c = app.config.lock().unwrap();
+        (c.tecla, c.tecla_marca)
+    };
     unsafe {
-        let _ = UnregisterHotKey(hwnd, 1);
-        let ok = RegisterHotKey(hwnd, 1, tecla.modificadores(), tecla.vk as u32).is_ok();
-        if ok {
-            app.avisar(format!("Pulsa {tecla} mientras juegas"), false);
-        } else {
-            app.avisar(format!("Otro programa usa {tecla}: elige otra"), true);
+        soltar_teclas(hwnd);
+        let poner = |id, t: Tecla| RegisterHotKey(hwnd, id, t.modificadores(), t.vk as u32).is_ok();
+        let ok = poner(TECLA_GUARDAR, tecla);
+        match marca {
+            _ if !ok => app.avisar(format!("Otro programa usa {tecla}: elige otra"), true),
+            Some(m) if !poner(TECLA_MARCAR, m) => {
+                app.avisar(format!("Otro programa usa {m}: elige otra"), true)
+            }
+            _ => app.avisar(format!("Pulsa {tecla} mientras juegas"), false),
         }
+    }
+}
+
+fn soltar_teclas(hwnd: HWND) {
+    unsafe {
+        let _ = UnregisterHotKey(hwnd, TECLA_GUARDAR);
+        let _ = UnregisterHotKey(hwnd, TECLA_MARCAR);
+    }
+}
+
+fn abrir_descarga() {
+    unsafe {
+        ShellExecuteW(None, w!("open"), version::PAGINA, None, None, SW_SHOWNORMAL);
     }
 }
 
@@ -530,6 +581,10 @@ fn menu(hwnd: HWND) {
         let _ = AppendMenuW(m, MF_STRING, ID_GALERIA, w!("Galería de clips"));
         let _ = AppendMenuW(m, MF_STRING, ID_ABRIR, w!("Abrir carpeta de clips"));
         let _ = AppendMenuW(m, MF_STRING, ID_MOSTRAR, w!("Mostrar ventana"));
+        let nueva = con_ui(|u| u.app.version_nueva.lock().unwrap().clone()).flatten();
+        if let Some(v) = nueva {
+            let _ = AppendMenuW(m, MF_STRING, ID_BAJAR, &HSTRING::from(format!("Descargar la versión {v}")));
+        }
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, None);
         let _ = AppendMenuW(m, MF_STRING, ID_SALIR, w!("Salir"));
         let mut p = POINT::default();
@@ -549,8 +604,9 @@ fn orden(hwnd: HWND, id: usize) {
         ID_CARPETA => elegir_carpeta(hwnd, &app),
         ID_FONDO_ELEGIR => elegir_imagen_fondo(hwnd, &app),
         ID_FONDO_RESET => restaurar_fondo_original(&app),
-        ID_CFG_CS2 => match jugadas::instalar_gsi_cs2() {
-            Some(ruta) => app.avisar(format!("CS2 listo: {}", ruta.display()), false),
+        ID_BAJAR => abrir_descarga(),
+        ID_CFG_CS2 => match app.detector.configurar_cs2(true) {
+            Some(_) => app.avisar("CS2 listo. Si está abierto, reinícialo".into(), false),
             None => app.avisar("No se encontró CS2 instalado en Steam (usa visión HUD)".into(), true),
         },
         ID_CREAR => entrar(hwnd, &app, escuadra::codigo_nuevo()),
@@ -615,16 +671,16 @@ fn orden(hwnd: HWND, id: usize) {
         ID_UNIR_CLIPS => herramienta(&app, &["--unir".as_ref()]),
         ID_PANTALLA => elegir_pantalla(hwnd, &app),
         ID_ELEGIR => app.elegir_ajustes(),
-        ID_TECLA => {
-            unsafe {
-                let _ = UnregisterHotKey(hwnd, 1);
-            }
+        ID_TECLA | ID_TECLA_MARCA => {
+            soltar_teclas(hwnd);
+            let cual = if id == ID_TECLA { TECLA_GUARDAR } else { TECLA_MARCAR };
             UI.with(|u| {
                 if let Some(u) = u.borrow_mut().as_mut() {
-                    u.pidiendo_tecla = true;
+                    u.pidiendo_tecla = cual;
                 }
             });
-            app.avisar("Esc para dejarla como estaba".into(), false);
+            let ayuda = if id == ID_TECLA { "Esc: dejarla como estaba" } else { "Esc: dejarla. Supr: quitarla" };
+            app.avisar(ayuda.into(), false);
         }
         ID_MICRO => {
             app.cambiar_micro(marcada(hwnd, ID_MICRO));
@@ -664,11 +720,12 @@ fn orden(hwnd: HWND, id: usize) {
             app.cambiar_audio(marcada(hwnd, ID_AUDIO));
             app.config.lock().unwrap().guardar();
         }
-        ID_SONIDO | ID_OCULTO | ID_AVISO => {
+        ID_SONIDO | ID_OCULTO | ID_AVISO | ID_VERSION => {
             let mut c = app.config.lock().unwrap();
             c.sonido = marcada(hwnd, ID_SONIDO);
             c.oculto = marcada(hwnd, ID_OCULTO);
             c.aviso = marcada(hwnd, ID_AVISO);
+            c.avisar_version = marcada(hwnd, ID_VERSION);
             c.guardar();
         }
         ID_INICIO => {
@@ -886,6 +943,8 @@ fn pintar(dc: HDC, hwnd: HWND, app: &App, e: &Estilo) {
         CLIPS => {
             rotulo(COL1, 0, "Carpeta");
             rotulo(COL1, 1, "Tecla para guardar");
+            let caja = e.caja(COL1 + 180, FILAS[1] - 2, 172, 18);
+            texto(dc, caja, "Tecla para marcar", e.fuerte, ROTULO, DT_LEFT);
             rotulo(COL1, 2, "También con el mando");
             rotulo(COL1, 3, "Límite de carpeta (GB)");
             rotulo(COL2, 3, "Balance Juego % / Voz %");
@@ -915,7 +974,11 @@ fn pintar(dc: HDC, hwnd: HWND, app: &App, e: &Estilo) {
             SUAVE,
         )
     };
-    texto(dc, e.caja(24, 516, ANCHO - 48, 20), &pie, e.chica, color, DT_LEFT | DT_END_ELLIPSIS);
+    let (pie, color) = match app.version_nueva.lock().unwrap().as_ref() {
+        Some(v) => (format!("Hay una versión nueva, la {v}. Haz clic aquí para descargarla"), acento_suave),
+        None => (pie, color),
+    };
+    texto(dc, e.caja(24, PIE, ANCHO - 48, 20), &pie, e.chica, color, DT_LEFT | DT_END_ELLIPSIS);
 }
 
 fn pintar_escuadra(dc: HDC, app: &App, e: &Estilo) {
@@ -1097,7 +1160,11 @@ unsafe extern "system" fn proceso(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             || id == ID_RECORTAR;
                         let en_tarjeta = !fuera_tarjeta;
                         let tipo = if id == ID_GUARDAR {
-                            Control::Principal(Some(app.config.lock().unwrap().tecla.to_string()), true)
+                            {
+                            // Un atajo largo taparía el texto del botón.
+                            let t = app.config.lock().unwrap().tecla.to_string();
+                            Control::Principal(Some(t).filter(|t| t.chars().count() <= 7), true)
+                        }
                         } else if es_interruptor(id) {
                             Control::Interruptor { en_tarjeta }
                         } else if (G_PERFIL..G_FIN).contains(&id) {
@@ -1129,7 +1196,19 @@ unsafe extern "system" fn proceso(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_ERASEBKGND => return LRESULT(1),
         WM_HOTKEY => {
             if let Some(app) = con_ui(|u| u.app.clone()) {
-                app.pedir_clip();
+                if wp.0 as i32 == TECLA_MARCAR {
+                    app.marcar();
+                } else {
+                    app.pedir_clip();
+                }
+            }
+        }
+        WM_LBUTTONDOWN => {
+            if let Some((app, e)) = con_ui(|u| (u.app.clone(), u.estilo)) {
+                let y = (lp.0 >> 16) as i16 as i32;
+                if y >= e.px(PIE) && app.version_nueva.lock().unwrap().is_some() {
+                    abrir_descarga();
+                }
             }
         }
         WM_TIMER => {
@@ -1349,7 +1428,8 @@ pub fn ejecutar(app: Arc<App>, oculto: bool) -> windows::core::Result<()> {
         // Sonido y clips
         crear(CLIPS, "Cambiar", b, foco, ID_CARPETA, [COL1 + 194, f(0), 75, 34]);
         crear(CLIPS, "Abrir", b, foco, ID_ABRIR, [COL1 + 277, f(0), 75, 34]);
-        crear(CLIPS, "", b, foco, ID_TECLA, [COL1, f(1), COL_ANCHO, 34]);
+        crear(CLIPS, "", b, foco, ID_TECLA, [COL1, f(1), 172, 34]);
+        crear(CLIPS, "", b, foco, ID_TECLA_MARCA, [COL1 + 180, f(1), 172, 34]);
 
         let c = app.config.lock().unwrap().clone();
         for (p, t, id, x, y, an, activa) in [
@@ -1366,6 +1446,7 @@ pub fn ejecutar(app: Arc<App>, oculto: bool) -> windows::core::Result<()> {
             (CLIPS, "Aviso en pantalla", ID_AVISO, COL2 + 178, FILAS[0] + 60, 174, c.aviso),
             (CLIPS, "Abrir con Windows", ID_INICIO, COL2, FILAS[0] + 91, 172, inicia_con_windows()),
             (CLIPS, "Empezar oculto", ID_OCULTO, COL2 + 178, FILAS[0] + 91, 174, c.oculto),
+            (CLIPS, "Avisar si hay una versión nueva (consulta a GitHub)", ID_VERSION, COL2, FILAS[0] + 122, COL_ANCHO, c.avisar_version),
         ] {
             let h = crear(p, t, BS_AUTOCHECKBOX, foco, id, [x, y, an, 22]);
             SendMessageW(h, BM_SETCHECK, WPARAM(activa as usize), LPARAM(0));
@@ -1411,7 +1492,7 @@ pub fn ejecutar(app: Arc<App>, oculto: bool) -> windows::core::Result<()> {
                 estilo,
                 controles,
                 pagina: VIDEO,
-                pidiendo_tecla: false,
+                pidiendo_tecla: 0,
                 icono,
                 taskbar_creada: RegisterWindowMessageW(w!("TaskbarCreated")),
             })

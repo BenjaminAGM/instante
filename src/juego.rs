@@ -73,6 +73,7 @@ fn es_juego(ruta: &str, pantalla_completa: bool, aprendidos: &[String]) -> bool 
     }
     pantalla_completa
         || JUEGOS_CONOCIDOS.contains(&nombre.as_str())
+        || nombre.starts_with("fivem")
         || CARPETAS.iter().any(|c| baja.contains(c))
 }
 
@@ -96,6 +97,15 @@ fn delante() -> Option<(HWND, u32, String)> {
         r.ok()?;
         Some((h, pid, String::from_utf16_lossy(&t[..n as usize])))
     }
+}
+
+/// Verdadero si la ventana de delante es de ese proceso en este mismo instante.
+pub fn en_primer_plano(pid: u32) -> bool {
+    let mut actual = 0;
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut actual));
+    }
+    pid != 0 && actual == pid
 }
 
 /// Verdadero si la ventana tapa el monitor entero, barra de tareas incluida.

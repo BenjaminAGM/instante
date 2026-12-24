@@ -18,6 +18,7 @@ mod jugadas;
 mod motor;
 mod tecla;
 mod ventana;
+mod version;
 
 use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};

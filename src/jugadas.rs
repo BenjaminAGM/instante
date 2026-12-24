@@ -41,20 +41,43 @@ pub struct DetectorJugadas {
     gsi_latido: AtomicU64,
     pub estado_texto: Mutex<String>,
     activo: AtomicBool,
+    /// Clave que CS2 manda en cada mensaje. Sin ella, cualquier programa o web podría fingir kills.
+    clave_cs2: Mutex<Option<String>>,
 }
 
 impl DetectorJugadas {
-    pub fn nuevo() -> Arc<Self> {
+    /// Con `renovar`, actualiza la configuración de CS2 si la persona ya la tenía puesta.
+    pub fn nuevo(renovar: bool) -> Arc<Self> {
         let d = Arc::new(Self {
             cola: Mutex::new(VecDeque::new()),
             gsi_latido: AtomicU64::new(0),
-            estado_texto: Mutex::new("Listo (GSI CS2 + Visión HUD)".into()),
+            estado_texto: Mutex::new("Visión HUD lista. Para CS2, pulsa Configurar CS2".into()),
             activo: AtomicBool::new(true),
+            clave_cs2: Mutex::default(),
         });
-        let _ = instalar_gsi_cs2();
+        if renovar {
+            let _ = d.configurar_cs2(false);
+        }
         let hilo = d.clone();
         std::thread::spawn(move || hilo.escuchar_gsi_cs2());
         d
+    }
+
+    /// Escribe la configuración en la carpeta de CS2. Sin `instalar`, solo renueva la que ya exista.
+    pub fn configurar_cs2(&self, instalar: bool) -> Option<PathBuf> {
+        for carpeta in carpetas_cs2() {
+            let destino = carpeta.join("gamestate_integration_instante.cfg");
+            if !instalar && !destino.exists() {
+                continue;
+            }
+            let clave = clave_guardada()?;
+            if std::fs::write(&destino, configuracion_cs2(&clave)).is_ok() {
+                *self.clave_cs2.lock().unwrap() = Some(clave);
+                *self.estado_texto.lock().unwrap() = "Listo (GSI CS2 + Visión HUD)".into();
+                return Some(destino);
+            }
+        }
+        None
     }
 
     pub fn gsi_reciente(&self, ahora_qpc: i64) -> bool {
@@ -112,6 +135,12 @@ impl DetectorJugadas {
     }
 
     fn procesar_gsi(&self, cuerpo: &str, kills_prev: &mut Option<u32>, fase_prev: &mut String) {
+        {
+            let clave = self.clave_cs2.lock().unwrap();
+            if clave.is_none() || json_cadena(cuerpo, &["auth", "token"]) != clave.as_deref() {
+                return;
+            }
+        }
         // Solo contar kills del propio jugador, no de compañeros al espectar.
         let Some(prov_id) = json_cadena(cuerpo, &["provider", "steamid"]) else { return };
         // Mientras haya latido se apaga la visión del HUD: solo vale un mensaje que se entiende.
@@ -235,11 +264,55 @@ fn json_valor<'a>(json: &'a str, ruta: &[&str]) -> Option<&'a str> {
     }
 }
 
-fn json_cadena<'a>(json: &'a str, ruta: &[&str]) -> Option<&'a str> {
+pub fn json_cadena<'a>(json: &'a str, ruta: &[&str]) -> Option<&'a str> {
     json_valor(json, ruta)?.strip_prefix('"')?.strip_suffix('"')
 }
-/// Busca la carpeta `cfg` de CS2 en Steam e instala `gamestate_integration_instante.cfg`.
-pub fn instalar_gsi_cs2() -> Option<PathBuf> {
+/// Clave de este PC para CS2; se crea la primera vez.
+fn clave_guardada() -> Option<String> {
+    let ruta = crate::config::carpeta_datos()?.join("cs2.txt");
+    let vale = |s: &str| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(s) = std::fs::read_to_string(&ruta).ok().filter(|s| vale(s)) {
+        return Some(s);
+    }
+    let mut b = [0u8; 16];
+    if !crate::escuadra::aleatorio(&mut b) {
+        return None;
+    }
+    let clave = crate::escuadra::a_hex(&b);
+    let _ = std::fs::create_dir_all(ruta.parent()?);
+    std::fs::write(&ruta, &clave).ok()?;
+    Some(clave)
+}
+
+fn configuracion_cs2(clave: &str) -> String {
+    format!(
+        r#""Instante AutoClips"
+{{
+    "uri" "http://127.0.0.1:{PUERTO_GSI_CS2}"
+    "timeout" "2.0"
+    "buffer"  "0.05"
+    "throttle" "0.05"
+    "heartbeat" "15.0"
+    "auth"
+    {{
+        "token" "{clave}"
+    }}
+    "data"
+    {{
+        "provider"            "1"
+        "map"                 "1"
+        "round"               "1"
+        "player_id"           "1"
+        "player_state"        "1"
+        "player_match_stats"  "1"
+    }}
+}}
+"#
+    )
+}
+
+/// Carpetas `cfg` de CS2 en las bibliotecas de Steam.
+fn carpetas_cs2() -> Vec<PathBuf> {
     let mut raices = vec![
         PathBuf::from(r"C:\Program Files (x86)\Steam"),
         PathBuf::from(r"D:\steam"),
@@ -290,41 +363,11 @@ pub fn instalar_gsi_cs2() -> Option<PathBuf> {
         }
     }
 
-    for bib in bibliotecas {
-        let cfg_dir = bib
-            .join("steamapps")
-            .join("common")
-            .join("Counter-Strike Global Offensive")
-            .join("game")
-            .join("csgo")
-            .join("cfg");
-        if cfg_dir.is_dir() {
-            let destino = cfg_dir.join("gamestate_integration_instante.cfg");
-            let contenido = "\
-\"Instante AutoClips\"
-{
-    \"uri\" \"http://127.0.0.1:47809\"
-    \"timeout\" \"2.0\"
-    \"buffer\"  \"0.05\"
-    \"throttle\" \"0.05\"
-    \"heartbeat\" \"15.0\"
-    \"data\"
-    {
-        \"provider\"            \"1\"
-        \"map\"                 \"1\"
-        \"round\"               \"1\"
-        \"player_id\"           \"1\"
-        \"player_state\"        \"1\"
-        \"player_match_stats\"  \"1\"
-    }
-}
-";
-            if std::fs::write(&destino, contenido).is_ok() {
-                return Some(destino);
-            }
-        }
-    }
-    None
+    bibliotecas
+        .into_iter()
+        .map(|b| b.join(r"steamapps\common\Counter-Strike Global Offensive\game\csgo\cfg"))
+        .filter(|c| c.is_dir())
+        .collect()
 }
 
 /// Analizador pasivo en GPU de emblemas de kill y carteles de fin de ronda (128x128 staging).
@@ -560,7 +603,8 @@ pub fn nombre_bonito_juego(exe: &str) -> String {
         "league of legends.exe" => "League of Legends",
         "rocketleague.exe" => "Rocket League",
         "minecraft.windows.exe" | "javaw.exe" => "Minecraft",
-        "gta5.exe" | " FiveM.exe" => "GTA V",
+        "gta5.exe" => "GTA V",
+        s if s.starts_with("fivem") => "GTA V",
         _ => {
             let base = b.trim_end_matches(".exe").trim_end_matches("-win64-shipping");
             if base.is_empty() {
@@ -751,6 +795,7 @@ mod pruebas {
             gsi_latido: AtomicU64::new(0),
             estado_texto: Mutex::default(),
             activo: AtomicBool::new(true),
+            clave_cs2: Mutex::new(Some("secreta".into())),
         }
     }
 
@@ -760,7 +805,7 @@ mod pruebas {
         let ronda = format!(r#""round": {{ "phase": "{fase}" }}"#);
         let (a, b) = if mapa_antes { (mapa, &ronda[..]) } else { (&ronda[..], mapa) };
         format!(
-            r#"{{"provider":{{"name":"CS","appid":730,"steamid":"765"}},{a},{b},
+            r#"{{"auth":{{"token":"secreta"}},"provider":{{"name":"CS","appid":730,"steamid":"765"}},{a},{b},
             "player":{{"steamid":"{jugador}","name":"}}\"round\":{{","state":{{"health":100,"round_kills":{kills}}}}},
             "previously":{{"player":{{"state":{{"round_kills":9}}}}}}}}"#
         )
@@ -788,6 +833,32 @@ mod pruebas {
             }
             assert_eq!(s, "kkkF", "mapa antes: {mapa_antes}");
             assert!(d.gsi_latido.load(Ordering::Relaxed) > 0);
+        }
+    }
+
+    #[test]
+    fn sin_la_clave_no_se_hace_caso() {
+        let d = detector();
+        let (mut kills, mut fase) = (None, String::new());
+        for k in [0, 1, 2] {
+            let m = carga("live", "765", k, true).replace("secreta", "otra");
+            d.procesar_gsi(&m, &mut kills, &mut fase);
+        }
+        *d.clave_cs2.lock().unwrap() = None;
+        d.procesar_gsi(&carga("live", "765", 3, true), &mut kills, &mut fase);
+        assert!(d.sacar().is_none() && d.gsi_latido.load(Ordering::Relaxed) == 0);
+        assert!(configuracion_cs2("abc").contains("\"token\" \"abc\""));
+    }
+
+    #[test]
+    fn nombres_de_juegos() {
+        for (exe, n) in [
+            ("FiveM.exe", "GTA V"),
+            ("FiveM_b2699_GTAProcess.exe", "GTA V"),
+            ("cs2.exe", "CS2"),
+            ("VALORANT-Win64-Shipping.exe", "Valorant"),
+        ] {
+            assert_eq!(nombre_bonito_juego(exe), n);
         }
     }
 

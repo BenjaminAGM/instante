@@ -30,6 +30,10 @@ pub struct Config {
     pub alto: u32,
     pub mbps: u32,
     pub tecla: Tecla,
+    /// Marca un momento para revisarlo después. Sin elegir, no ocupa ninguna tecla.
+    pub tecla_marca: Option<Tecla>,
+    /// Preguntar a GitHub al abrir si hay una versión nueva.
+    pub avisar_version: bool,
     pub carpeta: PathBuf,
     /// Grabar lo que suena en el PC.
     pub audio: bool,
@@ -119,6 +123,8 @@ impl Config {
             alto: 1080,
             mbps: 8,
             tecla: Tecla::f(8),
+            tecla_marca: None,
+            avisar_version: true,
             carpeta: usuario.join("Videos").join("Instante"),
             audio: true,
             solo_audio_juego: false,
@@ -164,6 +170,13 @@ impl Config {
             "alto" => self.alto = numero(360, 2160)?,
             "mbps" => self.mbps = numero(1, 50)?,
             "tecla" => self.tecla = Tecla::leer(v).ok_or("Esa tecla no sirve para guardar")?,
+            "tecla_marca" => {
+                self.tecla_marca = match v {
+                    "" | "0" => None,
+                    v => Some(Tecla::leer(v).ok_or("Esa tecla no sirve para marcar")?),
+                }
+            }
+            "avisar_version" => self.avisar_version = v != "0",
             "micro" => self.micro = v != "0",
             "solo_audio_juego" => self.solo_audio_juego = v != "0",
             "mezclar_voz" => self.mezclar_voz = v != "0",
@@ -220,7 +233,8 @@ impl Config {
                 "segundos={}\nfps={}\nalto={}\nmbps={}\ntecla={}\ncarpeta={}\naudio={}\nsonido={}\noculto={}\napodo={}\n\
                  micro={}\njuego={}\njuegos={}\naviso={}\nmando={}\npantalla={}\nlimite={}\n\
                  solo_audio_juego={}\nmezclar_voz={}\nvol_juego={}\nvol_micro={}\nsolo_ventana={}\ncursor={}\n\
-                 por_juego={}\npost_segundos={}\nauto_kills={}\npre_kill={}\nauto_limpiar={}\ntema={}\namigo_ip={}\n",
+                 por_juego={}\npost_segundos={}\nauto_kills={}\npre_kill={}\nauto_limpiar={}\ntema={}\namigo_ip={}\n\
+                 tecla_marca={}\navisar_version={}\n",
                 self.segundos,
                 self.fps,
                 self.alto,
@@ -250,7 +264,9 @@ impl Config {
                 self.pre_kill,
                 self.auto_limpiar as u8,
                 self.tema,
-                self.amigo_ip
+                self.amigo_ip,
+                self.tecla_marca.map(|t| t.to_string()).unwrap_or_default(),
+                self.avisar_version as u8
             ),
         );
     }

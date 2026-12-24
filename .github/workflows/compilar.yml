@@ -1,0 +1,54 @@
+# Pasa los tests y genera el instalador en cada cambio. No publica nada:
+# el instalador queda como artefacto de la ejecución, para revisarlo y subirlo a mano.
+name: Compilar
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CADENA: stable-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Instalar Rust
+        shell: pwsh
+        run: rustup toolchain install $env:CADENA --profile minimal
+
+      - name: Instalar Media Foundation si falta
+        shell: pwsh
+        run: |
+          $m = Get-WindowsFeature Server-Media-Foundation -ErrorAction SilentlyContinue
+          if ($m -and -not $m.Installed) { Install-WindowsFeature Server-Media-Foundation }
+
+      # Los tests que usan Internet se dejan fuera: dependen de ntfy.sh y gastan su cupo.
+      - name: Tests
+        shell: pwsh
+        run: cargo "+$env:CADENA" test --locked -- --skip rele_https_internet_en_vivo
+
+      - name: Instalar Inno Setup si falta
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --yes --no-progress
+          }
+
+      - name: Crear el instalador
+        shell: powershell
+        run: .\instalador\empaquetar.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Instalar-Instante
+          path: instalador/salida/Instalar-Instante.exe
+          if-no-files-found: error

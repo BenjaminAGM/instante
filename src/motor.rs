@@ -5,7 +5,7 @@ use crate::buffer::{Formato, Memoria, SEGUNDO};
 use crate::config::Config;
 use crate::escuadra::{Escuadra, Evento};
 use crate::jugadas::{CoordinadorJugadas, DetectorJugadas, OjoHud, OrdenAutoClip};
-use crate::{audio, captura, codificador, edicion, guardar, juego, jugadas};
+use crate::{audio, captura, codificador, edicion, guardar, juego, jugadas, version};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,8 @@ pub const WM_AJUSTES: u32 = WM_APP + 4;
 
 const PAUSA_LARGA: Duration = Duration::from_secs(60);
 const REPETIR: i64 = SEGUNDO / 10;
+/// Al volver al juego, lo que se espera a que la pantalla deje de mostrar la ventana anterior.
+const ASENTARSE: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Default)]
 pub struct Estado {
@@ -63,6 +65,10 @@ pub struct App {
     pub ultimo: Mutex<Option<PathBuf>>,
     pub ocupado: AtomicU64,
     pub escuadra: Mutex<Option<Arc<Escuadra>>>,
+    /// Momentos marcados en esta partida.
+    marcas: AtomicU32,
+    marcando: AtomicBool,
+    pub version_nueva: Mutex<Option<String>>,
     pub detector: Arc<DetectorJugadas>,
     pub coordinador: Mutex<CoordinadorJugadas>,
     turno: Mutex<()>,
@@ -129,7 +135,10 @@ impl App {
             ocupado: AtomicU64::new(0),
             audio: audio_flag,
             escuadra: Mutex::default(),
-            detector: DetectorJugadas::nuevo(),
+            marcas: AtomicU32::new(0),
+            marcando: AtomicBool::new(false),
+            version_nueva: Mutex::default(),
+            detector: DetectorJugadas::nuevo(!solo_local),
             coordinador: Mutex::default(),
             turno: Mutex::default(),
             solo_local,
@@ -192,6 +201,14 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             app.medir_carpeta();
+            if app.solo_local || !app.config.lock().unwrap().avisar_version {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(10));
+            if let Some(v) = version::buscar() {
+                *app.version_nueva.lock().unwrap() = Some(v);
+                app.mandar(WM_AJUSTES);
+            }
         });
     }
 
@@ -222,6 +239,11 @@ impl App {
                     if pid_prev != 0 && !pid_vivo(pid_prev) {
                         self.pid_juego.store(0, Ordering::Relaxed);
                         self.nombre_juego.lock().unwrap().clear();
+                        match self.marcas.swap(0, Ordering::Relaxed) {
+                            0 => {}
+                            1 => self.anunciar("1 momento marcado: revísalo en Galería".into(), false),
+                            n => self.anunciar(format!("{n} momentos marcados: revísalos en Galería"), false),
+                        }
                     }
                     self.pausa.store(solo_juego, Ordering::Relaxed);
                 }
@@ -464,8 +486,12 @@ impl App {
         let (mut cursor_cfg, mut solo_ventana_cfg, mut auto_kills_cfg) =
             (o.cursor, o.solo_ventana, o.auto_kills);
 
+        // Con "Solo ventana del juego": desde cuándo está delante, y si la copia ya es solo del juego.
+        let mut delante_desde: Option<Instant> = None;
+        let mut limpia = false;
+
         while generacion == self.generacion.load(Ordering::Relaxed) {
-            if vuelta % 15 == 0 {
+            if vuelta % 15 == 0 || !limpia {
                 let c = self.config.lock().unwrap();
                 cursor_cfg = c.cursor;
                 solo_ventana_cfg = c.solo_ventana;
@@ -489,22 +515,40 @@ impl App {
 
             // Privacidad "Solo ventana del juego": si otra ventana (Discord/escritorio) está delante,
             // congela la captura para no filtrar conversaciones privadas, y recorta al área cliente del juego.
-            let en_frente = self.juego_delante.load(Ordering::Relaxed);
-            if solo_ventana_cfg && !probar {
-                if en_frente {
-                    let h = self.hwnd_juego.load(Ordering::Relaxed);
-                    conversor.fijar_recorte(juego::caja_ventana_en_monitor(h, pantalla.zona));
-                } else {
-                    cod.atender(&self.memoria)?;
-                    std::thread::sleep(paso);
-                    siguiente = Instant::now();
-                    continue;
+            // Se mira en cada imagen, antes y después de copiarla, y no cada 350 ms como el resto.
+            let pid = self.pid_juego.load(Ordering::Relaxed);
+            let en_frente = self.juego_delante.load(Ordering::Relaxed) && juego::en_primer_plano(pid);
+            let privada = solo_ventana_cfg && !probar;
+            let caja = if privada && en_frente {
+                juego::caja_ventana_en_monitor(self.hwnd_juego.load(Ordering::Relaxed), pantalla.zona)
+            } else {
+                None
+            };
+            if privada && caja.is_some() {
+                if delante_desde.is_none() {
+                    (delante_desde, limpia) = (Some(Instant::now()), false);
                 }
             } else {
-                conversor.fijar_recorte(None);
+                (delante_desde, limpia) = (None, !privada);
             }
-
-            let cambio = pantalla.actualizar(&conversor, cursor_cfg);
+            let mut cambio = false;
+            // Sin caja (el juego está tapado, minimizado o en otra pantalla) no se copia nada.
+            if !privada || caja.is_some() {
+                conversor.fijar_recorte(caja);
+                cambio = pantalla.actualizar(&conversor, cursor_cfg);
+                if privada && !juego::en_primer_plano(pid) {
+                    (delante_desde, limpia) = (None, false);
+                } else if cambio && delante_desde.is_some_and(|d| d.elapsed() >= ASENTARSE) {
+                    limpia = true;
+                }
+            }
+            if !limpia {
+                pendiente = false;
+                cod.atender(&self.memoria)?;
+                std::thread::sleep(paso);
+                siguiente = Instant::now();
+                continue;
+            }
             pendiente |= cambio || probar;
             let t = ahora();
 
@@ -654,6 +698,35 @@ impl App {
         });
     }
 
+    /// Guarda el momento sin interrumpir, para decidir después en la Galería si vale la pena.
+    pub fn marcar(self: &Arc<App>) {
+        if self.memoria.lock().unwrap().video.is_empty() {
+            return self.anunciar("Todavía no hay nada que marcar".into(), true);
+        }
+        if self.marcando.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (dur, post) = {
+            let c = self.config.lock().unwrap();
+            (c.segundos as i64 * SEGUNDO, c.post_segundos as i64 * SEGUNDO)
+        };
+        let fin = ahora() + post;
+        let n = self.marcas.load(Ordering::Relaxed) + 1;
+        self.anunciar(format!("Momento {n} marcado"), false);
+        let app = self.clone();
+        std::thread::spawn(move || {
+            let _com = com();
+            esperar_hasta(fin);
+            {
+                let _turno = app.turno.lock().unwrap();
+                if app.guardar_interno(None, Some(&[(fin - dur, fin)]), Some(("", MARCA))) {
+                    app.marcas.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            app.marcando.store(false, Ordering::SeqCst);
+        });
+    }
+
     /// La pista mezclada va algo retrasada: espera a que llegue al final del clip.
     fn esperar_mezcla(&self, fin: Option<i64>) {
         if let (Some(fin), true) = (fin, self.mezclando.load(Ordering::Relaxed)) {
@@ -705,6 +778,7 @@ impl App {
         }
 
         let ok = resultado.is_ok();
+        let marca = etiqueta_auto.is_some_and(|(_, s)| s == MARCA);
         let texto = match resultado {
             Ok((seg, _)) => {
                 let mb = std::fs::metadata(&ruta).map_or(0.0, |m| m.len() as f64 / 1e6);
@@ -713,6 +787,7 @@ impl App {
                     (_, Some((j, s))) if s.starts_with("ronda-") => {
                         format!("{j} ({s}): {seg:.0} s, {mb:.0} MB")
                     }
+                    (_, Some((_, s))) if s == MARCA => format!("Momento marcado: {seg:.0} s, {mb:.0} MB"),
                     (_, Some((j, _))) => format!("Kill en {j}: {seg:.0} s, {mb:.0} MB"),
                     _ => format!("Clip guardado: {seg:.0} s, {mb:.0} MB"),
                 }
@@ -728,10 +803,13 @@ impl App {
         if ok && self.medir_carpeta() {
             let gb = self.ocupado.load(Ordering::Relaxed) as f64 / 1e9;
             self.anunciar(format!("Clip guardado. Ya ocupan {gb:.0} GB"), true);
+        } else if marca && ok {
+            // Ya se anunció al pulsar la tecla.
+            self.avisar(texto, false);
         } else {
             self.anunciar(texto, !ok);
         }
-        if sonido {
+        if sonido && !(marca && ok) {
             unsafe {
                 let _ = MessageBeep(if ok { MB_ICONASTERISK } else { MB_ICONHAND });
             }
@@ -790,6 +868,8 @@ impl App {
         let app = self.clone();
         std::thread::spawn(move || {
             let _com = com();
+            // Con margen extra, el final del clip aún no ha llegado.
+            esperar_hasta(e.fin);
             std::thread::sleep(Duration::from_millis(200));
             let _turno = app.turno.lock().unwrap();
             app.guardar_interno(Some(&e), None, None);
@@ -802,8 +882,20 @@ impl App {
         }
         let escuadra = self.escuadra.lock().unwrap().clone();
         if let Some(escuadra) = escuadra {
-            let duracion = self.config.lock().unwrap().segundos as i64 * SEGUNDO;
-            let mut e = escuadra.avisar(ahora() + self.desfase, duracion);
+            if self.guardando.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (duracion, post) = {
+                let c = self.config.lock().unwrap();
+                (c.segundos as i64 * SEGUNDO, c.post_segundos as i64 * SEGUNDO)
+            };
+            let fin = ahora() + post;
+            let app = self.clone();
+            std::thread::spawn(move || {
+                esperar_hasta(fin);
+                app.guardando.store(false, Ordering::SeqCst);
+            });
+            let mut e = escuadra.avisar(fin + self.desfase, duracion);
             e.fin -= self.desfase;
             return self.guardar_evento(e);
         }
@@ -827,6 +919,15 @@ impl App {
             app.guardando.store(false, Ordering::SeqCst);
         });
     }
+}
+
+/// Etiqueta en el nombre de los momentos marcados.
+pub const MARCA: &str = "marca";
+
+/// Duerme hasta ese instante, con un tope por si llega una hora absurda de otro PC.
+fn esperar_hasta(t: i64) {
+    let ms = ((t - ahora()) / 10_000).clamp(0, 15_000);
+    std::thread::sleep(Duration::from_millis(ms as u64));
 }
 
 fn pid_vivo(pid: u32) -> bool {
@@ -877,7 +978,7 @@ fn es_clip_de_instante(ruta: &Path) -> bool {
                 || r[FORMA.len()..].strip_prefix('_').is_some_and(|cola| {
                     cola.split('_').all(|p| {
                         let p = p.strip_prefix("ronda-").unwrap_or(p);
-                        p == "kill" || cifras(p.strip_suffix("kills").unwrap_or(p))
+                        p == "kill" || p == MARCA || cifras(p.strip_suffix("kills").unwrap_or(p))
                     })
                 }))
     };
@@ -921,6 +1022,7 @@ mod pruebas {
             "clip-2026-12-23_03-25-10.mp4",
             "clip-2026-12-23_03-25-10_2.mp4",
             "clip-2026-12-23_03-25-10_kill.mp4",
+            "clip-2026-12-23_03-25-10_marca_2.mp4",
             "clip-2026-12-23_03-25-10_3kills_2.mp4",
             "clip-2026-12-23_03-25-10_ronda-4kills [FAV].mp4",
             "fav-clip-1797909477751.mp4",
